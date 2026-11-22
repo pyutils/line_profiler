@@ -19,7 +19,7 @@ cdef class _SysMonitoringState:
 
     cpdef register(self, object handle_line,
                    object handle_return, object handle_yield,
-                   object handle_raise, object handle_reraise)
+                   object handle_unwind)
     cpdef deregister(self)
     cdef void call_callback(self, int event_id, object code,
                             object loc_args, object other_args) noexcept

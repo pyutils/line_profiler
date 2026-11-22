@@ -144,16 +144,14 @@ cdef extern from "timers.c":
 cdef int _LINE_EVENT = 0
 cdef int _PY_RETURN_EVENT = 0
 cdef int _PY_YIELD_EVENT = 0
-cdef int _RAISE_EVENT = 0
-cdef int _RERAISE_EVENT = 0
+cdef int _PY_UNWIND_EVENT = 0
 cdef object _DISABLE = None
 if _CAN_USE_SYS_MONITORING:
     _DISABLE = sys.monitoring.DISABLE
     _LINE_EVENT = sys.monitoring.events.LINE
     _PY_RETURN_EVENT = sys.monitoring.events.PY_RETURN
     _PY_YIELD_EVENT = sys.monitoring.events.PY_YIELD
-    _RAISE_EVENT = sys.monitoring.events.RAISE
-    _RERAISE_EVENT = sys.monitoring.events.RERAISE
+    _PY_UNWIND_EVENT = sys.monitoring.events.PY_UNWIND
 
 
 cdef struct BlockInfo:
@@ -304,10 +302,8 @@ cdef class _LineProfilerManager:
         Callback for |PY_RETURN|_ events
     :py:meth:`~.handle_yield_event`
         Callback for |PY_YIELD|_ events
-    :py:meth:`~.handle_raise_event`
-        Callback for |RAISE|_ events
-    :py:meth:`~.handle_reraise_event`
-        Callback for |RERAISE|_ events
+    :py:meth:`~.handle_unwind_event`
+        Callback for |PY_UNWIND|_ events
 
     Note:
         Documentations are for reference only, and all APIs are to be
@@ -316,18 +312,15 @@ cdef class _LineProfilerManager:
     .. |LINE| replace:: :py:attr:`!sys.monitoring.events.LINE`
     .. |PY_RETURN| replace:: :py:attr:`!sys.monitoring.events.PY_RETURN`
     .. |PY_YIELD| replace:: :py:attr:`!sys.monitoring.events.PY_YIELD`
-    .. |RAISE| replace:: :py:attr:`!sys.monitoring.events.RAISE`
-    .. |RERAISE| replace:: :py:attr:`!sys.monitoring.events.RERAISE`
+    .. |PY_UNWIND| replace:: :py:attr:`!sys.monitoring.events.PY_UNWIND`
     .. _LINE: https://docs.python.org/3/library/\
 sys.monitoring.html#monitoring-event-LINE
     .. _PY_RETURN: https://docs.python.org/3/library/\
 sys.monitoring.html#monitoring-event-PY_RETURN
     .. _PY_YIELD: https://docs.python.org/3/library/\
 sys.monitoring.html#monitoring-event-PY_YIELD
-    .. _RAISE: https://docs.python.org/3/library/\
-sys.monitoring.html#monitoring-event-RAISE
-    .. _RERAISE: https://docs.python.org/3/library/\
-sys.monitoring.html#monitoring-event-RERAISE
+    .. _PY_UNWIND: https://docs.python.org/3/library/\
+sys.monitoring.html#monitoring-event-PY_UNWIND
     """
     cdef TraceCallback *legacy_callback
     cdef _SysMonitoringState mon_state
@@ -526,25 +519,18 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
 
     @cython.profile(False)
     @cython.binding(False)
-    def handle_raise_event(
+    def handle_unwind_event(
             self, object code, int instruction_offset, object exception):
         """
-        Raise-event callback for :py:attr:`!sys.monitoring.events.RAISE`,
+        Unwind-event callback for :py:attr:`!sys.monitoring.events.PY_UNWIND`,
         passed to :py:func:`sys.monitoring.register_callback`.
-        """
-        self._handle_exit_event(
-            _RAISE_EVENT, code, instruction_offset, exception)
 
-    @cython.profile(False)
-    @cython.binding(False)
-    def handle_reraise_event(
-            self, object code, int instruction_offset, object exception):
-        """
-        Re-raise-event callback for :py:attr:`!sys.monitoring.events.RERAISE`,
-        passed to :py:func:`sys.monitoring.register_callback`.
+        Raising or re-raising an exception need not exit the frame: a
+        handler or context manager may still execute on the same line.
+        Retain its timing record until the next line or actual unwind.
         """
         self._handle_exit_event(
-            _RERAISE_EVENT, code, instruction_offset, exception)
+            _PY_UNWIND_EVENT, code, instruction_offset, exception)
 
     cdef bint _handle_exit_event(
             self, int event_id, object code, int offset, object obj) noexcept:
@@ -588,8 +574,7 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
             self.mon_state.register(self.handle_line_event,
                                     self.handle_return_event,
                                     self.handle_yield_event,
-                                    self.handle_raise_event,
-                                    self.handle_reraise_event)
+                                    self.handle_unwind_event)
 
     cpdef _handle_disable_event(self, prof):
         cdef TraceCallback* legacy_callback

@@ -75,13 +75,11 @@ cdef class _SysMonitoringState:
             frozenset({sys.monitoring.events.LINE,
                        sys.monitoring.events.PY_RETURN,
                        sys.monitoring.events.PY_YIELD,
-                       sys.monitoring.events.RAISE,
-                       sys.monitoring.events.RERAISE}))
+                       sys.monitoring.events.PY_UNWIND}))
         line_tracing_events = (sys.monitoring.events.LINE
                                | sys.monitoring.events.PY_RETURN
                                | sys.monitoring.events.PY_YIELD
-                               | sys.monitoring.events.RAISE
-                               | sys.monitoring.events.RERAISE)
+                               | sys.monitoring.events.PY_UNWIND)
     else:
         line_tracing_event_set = frozenset({})
         line_tracing_events = 0
@@ -96,7 +94,7 @@ cdef class _SysMonitoringState:
 
     cpdef register(self, object handle_line,
                    object handle_return, object handle_yield,
-                   object handle_raise, object handle_reraise):
+                   object handle_unwind):
         # Note: only activating `sys.monitoring` line events for the
         # profiled code objects in `LineProfiler.add_function()` may
         # seem like an obvious optimization, but:
@@ -126,8 +124,7 @@ cdef class _SysMonitoringState:
         for event_id, callback in [(mon.events.LINE, handle_line),
                                    (mon.events.PY_RETURN, handle_return),
                                    (mon.events.PY_YIELD, handle_yield),
-                                   (mon.events.RAISE, handle_raise),
-                                   (mon.events.RERAISE, handle_reraise)]:
+                                   (mon.events.PY_UNWIND, handle_unwind)]:
             self.callbacks[event_id] = mon.register_callback(
                 self.tool_id, event_id, callback)
 
