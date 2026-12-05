@@ -483,6 +483,44 @@ def test_time_between_calls_not_recorded(tracing_core, exit_via):
     assert sum(t for _, _, t in timings) * stats.unit < delay
 
 
+def test_last_time_per_thread(tracing_core):
+    """
+    Test that `LineProfiler.c_last_time` only gives a mapping on the
+    threads which have run profiled code (or disabled the profiler), and
+    still does after the records of the frames which ran it are dropped
+    on their exit.
+    """
+    import threading
+
+    def func():
+        return 1
+
+    def get_last_time():
+        try:
+            return prof.c_last_time
+        except KeyError:
+            return None
+
+    def worker():
+        prof.enable()
+        try:
+            last_times.append(get_last_time())
+            func()
+            last_times.append(get_last_time())
+        finally:
+            prof.disable()
+
+    prof = LineProfiler(func)
+    last_times = []
+    with prof:
+        func()
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert get_last_time() == {}
+    assert last_times == [None, {}]
+
+
 def test_code_extra_slots_exhausted(tracing_core):
     """
     Test that profiling still works (with a warning) when all the

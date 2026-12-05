@@ -40,6 +40,7 @@ cdef extern from "_profile_data.hpp" namespace "line_profiler":
                                  const void *frame_key)
         LastLine *get_last_line(unsigned long thread_ident,
                                 const void *frame_key)
+        void remove_last_line(LastLine *last)
         cbool has_thread(unsigned long thread_ident)
         const LastLine *latest_last_line(unsigned long thread_ident)
         void clear_last_lines(unsigned long thread_ident)

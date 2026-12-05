@@ -6,6 +6,9 @@
 // code objects find their block through a pointer cached on the code
 // object itself (see CodeCache), so recording a line event is only a few
 // pointer dereferences and array accesses.
+//
+// See the registry of the blocks in _line_profiler.pyx for which objects
+// own these structures, and why the access to them is safe.
 
 #ifndef LINE_PROFILER_PROFILE_DATA_HPP
 #define LINE_PROFILER_PROFILE_DATA_HPP
@@ -117,8 +120,8 @@ struct LastLine {
     // _line_profiler.pyx), so that the records of recursive calls don't
     // overwrite each other's
     const void *frame_key;
-    // Slot of the line in ProfileEntry.lines, -1 if there's no record
-    // (in which case the record is free for the thread's other frames)
+    // Slot of the line in ProfileEntry.lines (-1 only in a record just
+    // added by ProfileEntry.get_last_line(), until the line is set)
     int line_index;
     PY_LONG_LONG time;
 };
@@ -139,9 +142,15 @@ struct ProfileEntry {
     // they are kept out of index, where they would make almost every
     // padded function's line numbers look too sparse for a table.
     std::vector<int> lineless;
-    // Usually just the one frame of one thread, so a linear search is the
-    // fastest
+    // The records of the frames running the block (usually just the one),
+    // which are removed when the frames exit, so that the linear searches
+    // only go past those of the frames running at the time, however many
+    // frames and threads have run the block before
     std::vector<LastLine> last_lines;
+    // The idents of the threads which have had records (see
+    // has_thread()), kept apart since the records don't outlive their
+    // frames; the thread of the latest record is last
+    std::vector<unsigned long> threads;
 
     ProfileEntry(PyObject *profiler, Py_hash_t block_hash)
         : profiler(profiler), block_hash(block_hash) {}
@@ -176,7 +185,7 @@ struct ProfileEntry {
                                     const void *frame_key)
     {
         for (auto it = last_lines.rbegin(); it != last_lines.rend(); ++it) {
-            if (it->line_index >= 0 && it->thread_ident == thread_ident
+            if (it->thread_ident == thread_ident
                     && it->frame_key == frame_key) {
                 return &*it;
             }
@@ -185,35 +194,31 @@ struct ProfileEntry {
     }
 
     // Returns: the record of the thread for the frame if there is one,
-    // else a free slot for it (with line_index -1)
+    // else a new one (with line_index -1)
     inline LastLine *get_last_line(unsigned long thread_ident,
                                    const void *frame_key)
     {
-        LastLine *free_slot = NULL;
-        for (auto it = last_lines.rbegin(); it != last_lines.rend(); ++it) {
-            if (it->thread_ident != thread_ident) continue;
-            if (it->line_index < 0) {
-                if (free_slot == NULL) free_slot = &*it;
-            } else if (it->frame_key == frame_key) {
-                return &*it;
-            }
-        }
-        if (free_slot == NULL) {
-            last_lines.push_back(LastLine{thread_ident, frame_key, -1, 0});
-            return &last_lines.back();
-        }
-        free_slot->frame_key = frame_key;
-        return free_slot;
+        LastLine *last = find_last_line(thread_ident, frame_key);
+        if (last != NULL) return last;
+        add_thread(thread_ident);
+        last_lines.push_back(LastLine{thread_ident, frame_key, -1, 0});
+        return &last_lines.back();
     }
 
-    // Returns: whether the thread has any slots (i.e. it has run the
-    // block while it was profiled)
+    // Remove the record (e.g. when its frame exits) by moving the last
+    // one into its place, which keeps the vector contiguous
+    inline void remove_last_line(LastLine *last)
+    {
+        if (last != &last_lines.back()) *last = last_lines.back();
+        last_lines.pop_back();
+    }
+
+    // Returns: whether the thread has had any records (i.e. it has run
+    // the block while it was profiled)
     inline bool has_thread(unsigned long thread_ident) const
     {
-        for (const LastLine &last : last_lines) {
-            if (last.thread_ident == thread_ident) return true;
-        }
-        return false;
+        return (std::find(threads.begin(), threads.end(), thread_ident)
+                != threads.end());
     }
 
     // Returns: the thread's record of the most recently executed line,
@@ -222,7 +227,7 @@ struct ProfileEntry {
     {
         const LastLine *latest = NULL;
         for (const LastLine &last : last_lines) {
-            if (last.line_index >= 0 && last.thread_ident == thread_ident
+            if (last.thread_ident == thread_ident
                     && (latest == NULL || last.time > latest->time)) {
                 latest = &last;
             }
@@ -233,9 +238,29 @@ struct ProfileEntry {
     // Drop all the records of the thread
     inline void clear_last_lines(unsigned long thread_ident)
     {
-        for (LastLine &last : last_lines) {
-            if (last.thread_ident == thread_ident) last.line_index = -1;
+        last_lines.erase(
+            std::remove_if(last_lines.begin(), last_lines.end(),
+                           [thread_ident](const LastLine &last) {
+                               return last.thread_ident == thread_ident;
+                           }),
+            last_lines.end());
+    }
+
+private:
+    // Note that the thread has had a record (see has_thread())
+    inline void add_thread(unsigned long thread_ident)
+    {
+        // This runs for every new frame of the block, so the threads which
+        // ran it before mustn't slow it down: the thread is moved to the
+        // back, where it's searched for first, since the thread adding a
+        // record is usually the one which added the previous one
+        for (size_t i = threads.size(); i-- > 0;) {
+            if (threads[i] == thread_ident) {
+                std::swap(threads[i], threads.back());
+                return;
+            }
         }
+        threads.push_back(thread_ident);
     }
 };
 

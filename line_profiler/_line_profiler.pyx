@@ -257,6 +257,28 @@ cdef unordered_map[Py_hash_t, Block *] _blocks
 # freed block
 cdef unsigned long _blocks_generation = 1
 
+# Ownership of the native profiling data, and what makes using it safe:
+# - The registry owns the Blocks, and each profiler owns its
+#   ProfileEntries (see _LineProfilerBase._entries), which the Blocks
+#   only borrow.  The CodeCache on each code object (freed with the code
+#   object) borrows the Block of the code.
+# - The generation check in get_block() only tells whether a cached Block
+#   may have been freed since; it doesn't keep the Block alive.  What
+#   does is that all access to the registry, the caches and the profiling
+#   data is serialized by the GIL, and that the trace callbacks don't run
+#   Python code (which could deallocate a profiler, and so free Blocks)
+#   while using a Block.
+# - So the extension modules mustn't declare that they can run without
+#   the GIL (they leave Cython's freethreading_compatible directive off,
+#   so free-threaded builds of Python enable the GIL when importing
+#   them).  Without the GIL, a thread could pass the generation check
+#   and get a Block just before another thread frees it (which making
+#   _blocks_generation atomic wouldn't prevent), and threads would update
+#   the same timings and last-line records concurrently.  Supporting free
+#   threading needs synchronization covering both the registry lookups
+#   and the lifetime of the Blocks they return, as well as the profiling
+#   data.
+
 
 def _num_registered_blocks():
     """
@@ -302,18 +324,24 @@ cdef Block *lookup_block(object code, CodeCache *cache) noexcept:
     Slow path of :c:func:`get_block` (when the code object is seen for
     the first time or blocks have been added since): find the block of
     the code and cache it on the code object.
+
+    Note:
+        If the block can't be cached (there's no scratch slot, or no
+        memory for the cache), it is still found, just without caching.
     """
+    cdef Py_hash_t block_hash
     if cache == NULL:
-        cache = new_code_cache(compute_block_hash(code))
+        block_hash = compute_block_hash(code)
+        if _CODE_CACHE_INDEX < 0:
+            return find_block(block_hash)
+        cache = new_code_cache(block_hash)
         if cache == NULL:
-            return NULL
-        if (_CODE_CACHE_INDEX < 0
-                or PyUnstable_Code_SetExtra(
-                    code, _CODE_CACHE_INDEX, <void *>cache) < 0):
+            return find_block(block_hash)
+        if PyUnstable_Code_SetExtra(
+                code, _CODE_CACHE_INDEX, <void *>cache) < 0:
             PyErr_Clear()
-            block = find_block(cache.block_hash)
             free_code_cache(cache)
-            return block
+            return find_block(block_hash)
     cache.generation = _blocks_generation
     cache.block = find_block(cache.block_hash)
     return cache.block
@@ -1548,8 +1576,8 @@ cdef inline bint inner_trace_callback(
             last.time = hpTimer()
         else:
             # We are returning from a function, not executing a line.
-            # Delete the last_time record (freeing the slot).
-            last.line_index = -1
+            # Delete the last_time record.
+            entry.remove_last_line(last)
     # (We only get the time if some instance is profiling the location)
     return has_time
 
