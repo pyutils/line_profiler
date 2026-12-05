@@ -272,24 +272,6 @@ cleanup:
     return;
 }
 
-void disable_line_events(PyFrameObject *py_frame)
-{
-    /* Stop line events from being generated for the frame (e.g. because
-     * its code isn't being profiled) */
-    py_frame->f_trace_lines = 0;
-}
-
-void enable_line_events(PyFrameObject *py_frame, PyObject *manager)
-{
-    /* Undo `disable_line_events()`, i.e. let the frame generate line
-     * events again (e.g. because its code is now being profiled), unless
-     * it has a frame-local trace function other than `manager` (which
-     * may have turned them off itself) */
-    PyObject *f_trace = py_frame->f_trace;
-    if (f_trace == NULL || f_trace == Py_None || f_trace == manager)
-        py_frame->f_trace_lines = 1;
-}
-
 Py_uintptr_t monitoring_restart_version()
 #if PY_VERSION_HEX >= 0x030c00b1  // 3.12.0b1
 {
@@ -301,3 +283,151 @@ Py_uintptr_t monitoring_restart_version()
 #else
 { return (Py_uintptr_t)0; }  // Dummy implementation
 #endif
+
+int legacy_lines(PyObject *code, int on)
+{
+    /* With the legacy trace system on Python 3.12+, `sys.settrace()` is
+     * implemented with `sys.monitoring`, as the tool
+     * `PY_MONITORING_SYS_TRACE_ID`, which gets global LINE and JUMP events
+     * (so that all code is instrumented for line events) while any thread
+     * is tracing.  `update_legacy_lines()` in `_line_profiler.pyx` moves
+     * them to the code being profiled while line_profiler's trace callback
+     * is the only trace function; CPython then generates its line events
+     * as before, and any call to `sys.settrace()` makes them global again.
+     *
+     * Returns: whether the tool has the events (globally if `code` is
+     * NULL, else locally on `code`; -1 if it has no monitoring data, or
+     * on other versions and on free-threaded builds), having first set
+     * them if `on` >= 0 (globally only if any thread is tracing) */
+#if PY_VERSION_HEX >= 0x030c00b1 && !defined(Py_GIL_DISABLED)
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    const uint8_t bit = 1 << PY_MONITORING_SYS_TRACE_ID;
+    _PyCoMonitoringData *data;
+    uint8_t *tools;
+    if (code == NULL) {
+        tools = interp->monitors.tools;
+        if (on > 0 && !interp->sys_tracing_threads) on = -1;
+    }
+    else {
+        if (!PyCode_Check(code)) return -1;
+        data = ((PyCodeObject *)code)->_co_monitoring;
+        if (data == NULL) return -1;
+        tools = data->local_monitors.tools;
+#   if PY_VERSION_HEX >= 0x030e0000  // (Outdated tools' events are dropped)
+        data->tool_versions[PY_MONITORING_SYS_TRACE_ID] =
+            interp->monitoring_tool_versions[PY_MONITORING_SYS_TRACE_ID];
+#   endif
+    }
+    if (on >= 0) {
+        tools[PY_MONITORING_EVENT_LINE] = (uint8_t)(
+            on ? tools[PY_MONITORING_EVENT_LINE] | bit
+               : tools[PY_MONITORING_EVENT_LINE] & ~bit);
+        tools[PY_MONITORING_EVENT_JUMP] = (uint8_t)(
+            on ? tools[PY_MONITORING_EVENT_JUMP] | bit
+               : tools[PY_MONITORING_EVENT_JUMP] & ~bit);
+    }
+    return (tools[PY_MONITORING_EVENT_LINE] & bit) != 0;
+#else
+    (void)code;
+    (void)on;
+    return -1;
+#endif
+}
+
+int only_tracing_with(Py_tracefunc func)
+{
+    /* Whether all the threads which have a trace function have `func`
+     * (Note: walking the thread states without the lock is safe as long
+     * as nothing in the loop runs Python code, with the GIL held) */
+    PyThreadState *tstate = PyInterpreterState_ThreadHead(
+        PyInterpreterState_Get());
+    for (; tstate != NULL; tstate = PyThreadState_Next(tstate)) {
+        if (tstate->c_tracefunc != NULL && tstate->c_tracefunc != func) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+PyObject *traced_frames(Py_tracefunc func)
+{
+    /* The frames running on the other threads whose trace function is
+     * `func` (a new list, NULL on error)
+     * (Note: walking the thread states without the lock is safe as long
+     * as nothing in the loop runs Python code, which only the garbage
+     * collector could, e.g. when frame objects are created) */
+    PyThreadState *current = PyThreadState_Get(), *tstate;
+    PyObject *frames = PyList_New(0), *frame;
+    int gc_was_enabled, error = 0;
+    if (frames == NULL) return NULL;
+    gc_was_enabled = PyGC_Disable();
+    for (tstate = PyInterpreterState_ThreadHead(current->interp);
+            tstate != NULL && !error; tstate = PyThreadState_Next(tstate)) {
+        if (tstate == current || tstate->c_tracefunc != func) continue;
+        frame = (PyObject *)PyThreadState_GetFrame(tstate);
+        if (frame != NULL) {
+            error = PyList_Append(frames, frame) < 0;
+            Py_DECREF(frame);
+        }
+    }
+    if (gc_was_enabled) PyGC_Enable();
+    if (error) Py_CLEAR(frames);
+    return frames;
+}
+
+int tracing_with(Py_tracefunc func)
+{
+    /* Whether the current thread's trace function is `func` */
+    return PyThreadState_Get()->c_tracefunc == func;
+}
+
+void resync_legacy_trace_events(void)
+{
+    /* Make CPython set the `sys.monitoring` events of the legacy trace
+     * system anew (restoring the line events moved by `legacy_lines()`,
+     * and re-instrumenting the code accordingly), as whenever a trace
+     * function is set, by setting the current thread's again */
+    PyThreadState *tstate = PyThreadState_Get();
+    PyObject *traceobj = tstate->c_traceobj;
+#if PY_VERSION_HEX >= 0x030c00b1 && !defined(Py_GIL_DISABLED)
+    if (!tstate->interp->sys_tracing_threads) return;  // (No events)
+#endif
+    Py_XINCREF(traceobj);
+    PyEval_SetTrace(tstate->c_tracefunc, traceobj);
+    Py_XDECREF(traceobj);
+}
+
+int free_tool_quietly(int tool_id, PyObject *name)
+{
+    /* Free the `sys.monitoring` tool ID claimed as `name` if it has no
+     * events (global or, as it is only used for, local, see
+     * `refresh_code()` in `_line_profiler.pyx`) nor callbacks, like
+     * `sys.monitoring.free_tool_id()` does on Python 3.12 and 3.13: on
+     * 3.14+, that also bumps the version of the instrumentation (see
+     * `_PyMonitoring_ClearToolId()`), only needed for clearing the tool's
+     * events and callbacks, and limited to 2**24 bumps per interpreter.
+     *
+     * Returns: whether it freed it (-1 on other versions or builds, where
+     * `sys.monitoring.free_tool_id()` is to be used) */
+#if PY_VERSION_HEX >= 0x030e0000 && !defined(Py_GIL_DISABLED)
+    PyInterpreterState *interp = PyInterpreterState_Get();
+    const uint8_t bit = 1 << tool_id;
+    int event;
+    if (tool_id < 0 || tool_id >= PY_MONITORING_TOOL_IDS
+            || interp->monitoring_tool_names[tool_id] != name) {
+        return 0;
+    }
+    for (event = 0; event < _PY_MONITORING_UNGROUPED_EVENTS; event++) {
+        if (interp->monitors.tools[event] & bit) return 0;
+    }
+    for (event = 0; event < _PY_MONITORING_EVENTS; event++) {
+        if (interp->monitoring_callables[tool_id][event] != NULL) return 0;
+    }
+    Py_CLEAR(interp->monitoring_tool_names[tool_id]);
+    return 1;
+#else
+    (void)tool_id;
+    (void)name;
+    return -1;
+#endif
+}

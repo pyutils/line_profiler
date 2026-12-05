@@ -38,9 +38,13 @@ int call_callback(
     PyObject *arg
 );
 void set_local_trace(PyObject *manager, PyFrameObject *py_frame);
-void disable_line_events(PyFrameObject *py_frame);
-void enable_line_events(PyFrameObject *py_frame, PyObject *manager);
 Py_uintptr_t monitoring_restart_version();
+int legacy_lines(PyObject *code, int on);
+int only_tracing_with(Py_tracefunc func);
+PyObject *traced_frames(Py_tracefunc func);
+int tracing_with(Py_tracefunc func);
+void resync_legacy_trace_events(void);
+int free_tool_quietly(int tool_id, PyObject *name);
 
 #ifdef __cplusplus
 }

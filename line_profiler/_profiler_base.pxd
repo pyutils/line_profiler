@@ -41,6 +41,8 @@ cdef class _LineProfilerBase:
     cdef set _threads_with_last_time
     # Factor converting the raw timings to .timer_units
     cdef double _ticks_to_units
+    # Whether it profiles Cython code (see eval_frame_hook.h)
+    cdef bint _profiles_cython
     cdef public list functions
     cdef public dict code_hash_map, dupes_map
     cdef public double timer_unit

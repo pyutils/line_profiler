@@ -29,6 +29,7 @@ from libcpp.vector cimport vector
 import functools
 import threading
 import types
+import weakref
 from warnings import warn
 
 from line_profiler._diagnostics import (
@@ -122,11 +123,22 @@ cdef extern from "c_trace_callbacks.h":  # Legacy tracing
         PyObject *disabler, TraceCallback *callback,
         PyFrameObject *py_frame, int what, PyObject *arg)
     cdef void set_local_trace(PyObject *manager, PyFrameObject *py_frame)
-    cdef void c_disable_line_events "disable_line_events"(
-        PyFrameObject *py_frame)
-    cdef void c_enable_line_events "enable_line_events"(
-        PyFrameObject *py_frame, PyObject *manager)
     cdef Py_uintptr_t monitoring_restart_version()
+    cdef int legacy_lines(PyObject *code, int on)
+    cdef int only_tracing_with(Py_tracefunc func)
+    cdef int tracing_with(Py_tracefunc func)
+    cdef object traced_frames(Py_tracefunc func)
+    cdef void resync_legacy_trace_events()
+    cdef int free_tool_quietly(int tool_id, PyObject *name)
+
+cdef extern from "eval_frame_hook.h":  # Legacy tracing on Python < 3.12
+    int LP_HAVE_EVAL_FRAME_HOOK
+    ctypedef int (*lp_tracing_decision)(
+        PyObject *traceobj, PyObject *code) noexcept
+    void lp_eval_frame_hook_acquire(Py_tracefunc tracefunc,
+                                    lp_tracing_decision decision)
+    void lp_eval_frame_hook_release()
+    void lp_hook_changed()
 
 cdef extern from "timers.c":
     PY_LONG_LONG hpTimer()
@@ -138,6 +150,7 @@ cdef extern from "timers.c":
 # which case the raw timings are in ticks, and are converted to
 # hpTimerUnit()s in the views of the data (e.g. LineProfiler.get_stats())
 USING_TSC = bool(hpTimerInit(USE_TSC))
+HAVE_EVAL_FRAME_HOOK = bool(LP_HAVE_EVAL_FRAME_HOOK)
 
 
 # sys.monitoring event ids, looked up once here rather than on every
@@ -266,44 +279,211 @@ cdef inline Block *get_block(object code) noexcept:
     return lookup_block(code, <CodeCache *>cache)
 
 
-# Whether legacy_trace_callback() has turned off the line events of any
-# frame (see restore_line_events())
-cdef bint _frame_lines_disabled = False
+# With the legacy trace system on Python 3.12+ (see update_legacy_lines()):
+# the name with which a sys.monitoring tool ID is claimed (only while
+# re-instrumenting code, see claim_tool()), whether the line events of
+# sys.settrace() are restricted to the code being profiled, whether that
+# failed (in which case they aren't, until no profiler is active), and the
+# code objects given local ones
+cdef str _LEGACY_LINES_TOOL = 'line_profiler (legacy)'
+cdef bint _legacy_lines_localized = False
+cdef bint _legacy_lines_failed = False
+# (Weakly referenced, so that they don't outlive their functions, taking
+# their local line events with them)
+cdef object _legacy_lines_codes = weakref.WeakSet()
+# The `_blocks_generation` when `_legacy_lines_codes` was last checked for
+# code which isn't profiled anymore
+cdef unsigned long _legacy_lines_generation = 0
+# The numbers of `_LineProfilerManager`s with active profilers, and of
+# those which trace all code (see `_LineProfilerManager._update_state()`),
+# kept so that what to do (on every enable and disable) doesn't depend on
+# the number of threads ever profiled
+cdef Py_ssize_t _active_managers = 0
+cdef Py_ssize_t _tracing_all_managers = 0
 
 
-cdef restore_line_events():
+def _legacy_line_events_localized():
     """
-    With the legacy trace system, turn the line events back on for the
-    frames currently running (on all threads) whose code is now profiled
-    by an active profiler on their thread, but whose line events
-    :c:func:`legacy_trace_callback` turned off because it wasn't when they
-    started (e.g. because a function was added to a profiler, or a
-    profiler was enabled, in the meantime).
-
-    Note:
-        Suspended generators and coroutines are dealt with when they are
-        resumed (see :c:func:`legacy_trace_callback`).
+    Returns:
+        Whether the line events of the legacy trace system are restricted
+        to the code being profiled (on Python 3.12+, see
+        ``update_legacy_lines()``; any call to :py:func:`sys.settrace`
+        makes them global again)
     """
-    cdef _LineProfilerManager manager
-    if not (USE_LEGACY_TRACE and _frame_lines_disabled):
+    return _legacy_lines_localized and legacy_lines(NULL, -1) == 0
+
+
+cdef object claim_tool():
+    """
+    Returns:
+        A free :py:mod:`sys.monitoring` tool ID, now claimed (to be freed
+        with :py:func:`release_tool` once done with it), or
+        :py:data:`None`
+    """
+    mon = sys.monitoring
+    for tool in 4, 3, 5, 1, 0, 2:  # (Those without a set purpose first)
+        if mon.get_tool(tool) is None:
+            mon.use_tool_id(tool, _LEGACY_LINES_TOOL)
+            return tool
+    return None
+
+
+cdef void release_tool(object tool) noexcept:
+    """
+    Free the tool ID from :py:func:`claim_tool` (unless something else
+    claimed it since).
+    """
+    mon = sys.monitoring
+    try:
+        if (mon.get_tool(tool) is _LEGACY_LINES_TOOL
+                and free_tool_quietly(
+                    tool, <PyObject *>_LEGACY_LINES_TOOL) != 1):
+            mon.free_tool_id(tool)
+    except Exception:
+        pass
+
+
+cdef void refresh_code(object tool, object code, int lines=-1) except *:
+    """
+    Re-instrument ``code`` (as setting its local events does) with the
+    claimed ``tool``, having given it local line events of
+    :py:func:`sys.settrace` if ``lines`` is 1 (or removed them if 0).
+    """
+    set_local_events = sys.monitoring.set_local_events
+    # (Also allocates the monitoring data of the code object if needed)
+    set_local_events(tool, code, _PY_RETURN_EVENT)
+    try:
+        if lines >= 0:
+            legacy_lines(<PyObject *>code, lines)
+    finally:
+        set_local_events(tool, code, 0)
+
+
+cdef void stop_localizing() noexcept:
+    """
+    Make the line events of :py:func:`sys.settrace` global again, until no
+    profiler is active (e.g. if code couldn't be re-instrumented).
+    """
+    global _legacy_lines_localized, _legacy_lines_failed
+    _legacy_lines_failed = True
+    _legacy_lines_localized = False
+    resync_legacy_trace_events()
+
+
+cdef void localize_lines(object code) noexcept:
+    """
+    Give ``code`` (if profiled) local line events of
+    :py:func:`sys.settrace`, if it doesn't have them yet.
+    """
+    if (legacy_lines(<PyObject *>code, -1) == 1
+            or get_block(code) == NULL):
         return
-    managers = LineProfiler._managers
-    for thread_id, frame in sys._current_frames().items():
-        # Only the profilers active on the frames' thread record their
-        # line events (and the frames of a thread without any don't
-        # generate any)
-        manager = managers.get(thread_id)
-        if manager is None or manager._active.empty():
-            continue
+    tool = None
+    try:
+        tool = claim_tool()
+        if tool is None:
+            raise LookupError('no free sys.monitoring tool ID')
+        refresh_code(tool, code, 1)
+        _legacy_lines_codes.add(code)
+    except Exception:  # (E.g. shim code objects can't be instrumented)
+        stop_localizing()
+    finally:
+        if tool is not None:
+            release_tool(tool)
+
+
+cdef void update_legacy_lines() noexcept:
+    """
+    With the legacy trace system on Python 3.12+, while line_profiler's
+    trace callback is the only trace function (and doesn't wrap others,
+    nor profile Cython code, which only gets global line events), restrict
+    the line events of :py:func:`sys.settrace` to the code being profiled,
+    so that the rest of the code runs uninstrumented (see
+    ``c_trace_callbacks.c``); else make them global again.  (The profiled
+    code keeps its local line events until it isn't profiled anymore.)
+    """
+    global _legacy_lines_localized, _legacy_lines_failed
+    global _legacy_lines_generation
+    cdef bint localize, active = _active_managers > 0
+    if not USE_LEGACY_TRACE or legacy_lines(NULL, -1) < 0:
+        return
+    localize = (
+        active and not _tracing_all_managers and not _legacy_lines_failed
+        and only_tracing_with(<Py_tracefunc>legacy_trace_callback))
+    if not active:
+        _legacy_lines_failed = False
+    tool = None
+    try:
+        if localize:
+            # Give the profiled code which is running local line events
+            # (the rest gets them when called, see legacy_trace_callback()),
+            # so that it keeps getting them (when it is next instrumented)
+            # Note: the running frames' code was instrumented with the
+            # global line events (if just added), and isn't instrumented
+            # anew without them (which would cost more, the more frames and
+            # threads there are): so those of the frames which run more
+            # lines while profiling get line events, as before profiling
+            # started
+            todo = [code for code in running_codes()
+                    if legacy_lines(<PyObject *>code, -1) != 1
+                    and get_block(code) != NULL]
+            if todo:
+                tool = claim_tool()
+                if tool is None:
+                    raise LookupError('no free sys.monitoring tool ID')
+            if legacy_lines(NULL, -1) == 1:
+                legacy_lines(NULL, 0)
+            _legacy_lines_localized = True
+            for code in todo:
+                if legacy_lines(<PyObject *>code, -1) != 1:  # (Repeated)
+                    refresh_code(tool, code, 1)
+                    _legacy_lines_codes.add(code)
+        else:
+            _legacy_lines_localized = False
+            if legacy_lines(NULL, -1) == 0:
+                resync_legacy_trace_events()
+            # The code which isn't profiled anymore (which can only be
+            # since profilers were added or removed) loses its local line
+            # events (which the profiled code keeps, as it would only get
+            # them back when profiled again, at a cost on every enable)
+            if not active and _legacy_lines_generation != _blocks_generation:
+                todo = [code for code in list(_legacy_lines_codes)
+                        if get_block(code) == NULL]
+                if todo:
+                    tool = claim_tool()
+                if not todo or tool is not None:  # (Else retry next time)
+                    for code in todo:
+                        try:
+                            refresh_code(tool, code, 0)
+                        except Exception:
+                            pass
+                        _legacy_lines_codes.discard(code)
+                    _legacy_lines_generation = _blocks_generation
+    except Exception:
+        stop_localizing()
+    finally:
+        if tool is not None:
+            release_tool(tool)
+
+
+cdef list running_codes():
+    """
+    Returns:
+        The code of the frames running on this thread, and on the other
+        threads tracing with ``legacy_trace_callback()`` (the others get no
+        line events, see ``update_legacy_lines()``)
+    """
+    # (A list, since hashing code objects is costly; it may repeat them)
+    codes = []
+    frame = sys._getframe()
+    while frame is not None:
+        codes.append(frame.f_code)
+        frame = frame.f_back
+    for frame in traced_frames(<Py_tracefunc>legacy_trace_callback):
         while frame is not None:
-            if (not frame.f_trace_lines
-                    and is_profiled(get_block(frame.f_code),
-                                    &manager._active)):
-                # (Unless it has another frame-local trace function,
-                # which may have turned them off itself)
-                c_enable_line_events(<PyFrameObject *>frame,
-                                     <PyObject *>manager)
+            codes.append(frame.f_code)
             frame = frame.f_back
+    return codes
 
 
 def disable_line_events(trace_func: Callable) -> Callable:
@@ -420,6 +600,14 @@ sys.monitoring.html#monitoring-event-RERAISE
     cdef int _wrap_trace
     cdef int _set_frame_local_trace
     cdef int recursion_guard
+    # Whether to trace all the code with the legacy trace system, not just
+    # that being profiled (see eval_frame_hook.h and update_legacy_lines()):
+    # if wrapping other trace functions, or if an active profiler profiles
+    # Cython code (which is traced via the frames calling it)
+    cdef bint _trace_all
+    # Whether the instance is counted in `_active_managers` and
+    # `_tracing_all_managers`
+    cdef bint _counted_active, _counted_trace_all
 
     def __init__(
             self, tool_id: int, wrap_trace: bool, set_frame_local_trace: bool):
@@ -433,7 +621,8 @@ sys.monitoring.html#monitoring-event-RERAISE
             set_frame_local_trace (bool)
                 If using the legacy trace system, whether to insert the
                 instance as a frame's :py:attr:`~frame.f_trace` upon
-                entering a function scope.
+                entering a function scope (if the frame is traced, see
+                :py:class:`~.LineProfiler`).
 
         See also:
             :py:class:`~.LineProfiler`
@@ -450,6 +639,7 @@ sys.monitoring.html#monitoring-event-RERAISE
         for prof in self._active:
             Py_XDECREF(prof)
         self._active.clear()
+        self._update_state()
 
     property active_instances:
         def __get__(self):
@@ -469,6 +659,8 @@ sys.monitoring.html#monitoring-event-RERAISE
                 return False
         Py_INCREF(prof_)
         self._active.push_back(prof_)
+        self._update_state()
+        lp_hook_changed()
         return True
 
     cdef void _remove_active(self, object prof) noexcept:
@@ -477,8 +669,28 @@ sys.monitoring.html#monitoring-event-RERAISE
         for i in range(self._active.size()):
             if self._active[i] == prof_:
                 self._active.erase(self._active.begin() + i)
+                self._update_state()
+                lp_hook_changed()
                 Py_XDECREF(prof_)
                 return
+
+    cdef void _update_state(self) noexcept:
+        """
+        Update :py:attr:`._trace_all`, and the counts of the managers
+        which are active and trace all code.
+        """
+        global _active_managers, _tracing_all_managers
+        cdef PyObject *prof
+        cdef bint active = not self._active.empty()
+        self._trace_all = self._wrap_trace
+        for prof in self._active:
+            if (<_LineProfilerBase><object>prof)._profiles_cython:
+                self._trace_all = True
+        _active_managers += <Py_ssize_t>active - self._counted_active
+        _tracing_all_managers += (<Py_ssize_t>(active and self._trace_all)
+                                  - self._counted_trace_all)
+        self._counted_active = active
+        self._counted_trace_all = active and self._trace_all
 
     @cython.profile(False)
     def __call__(self, frame: types.FrameType, event: str, arg):
@@ -517,8 +729,10 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
         # Set the C-level trace callback back to
         # `legacy_trace_callback()` where appropriate, so that future
         # calls can bypass this `.__call__()` method
-        if _gettrace() is self:
+        if (not tracing_with(<Py_tracefunc>legacy_trace_callback)
+                and _gettrace() is self):
             PyEval_SetTrace(legacy_trace_callback, self)
+            update_legacy_lines()
         return self
 
     def wrap_local_f_trace(self, trace_func: Callable) -> Callable:
@@ -627,17 +841,19 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
             return
         # The code profiled by prof may have had its events disabled while
         # it wasn't being profiled
-        if USE_LEGACY_TRACE:
-            restore_line_events()
-        else:
+        if not USE_LEGACY_TRACE:
             restart_disabled_events()
         if already_active:
+            update_legacy_lines()  # (prof's running code may need lines)
             return
         if USE_LEGACY_TRACE:
             legacy_callback = alloc_callback()
             populate_callback(legacy_callback)
             self.legacy_callback = legacy_callback
             PyEval_SetTrace(legacy_trace_callback, self)
+            lp_eval_frame_hook_acquire(
+                <Py_tracefunc>legacy_trace_callback, legacy_frame_tracing)
+            update_legacy_lines()
         else:
             self.mon_state.register(self.handle_line_event,
                                     self.handle_return_event,
@@ -659,6 +875,8 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
             restore_callback(legacy_callback)
             free_callback(legacy_callback)
             self.legacy_callback = NULL
+            lp_eval_frame_hook_release()
+            update_legacy_lines()
         else:
             # Let other tools using the tool ID (now or later) receive the
             # events we disabled for ourselves again (freeing the tool ID
@@ -675,6 +893,9 @@ line_profiler/blob/main/line_profiler/_line_profiler.pyx
                 # disabled while not wrapping
                 restart_disabled_events()
             self._wrap_trace = 1 if wrap_trace else 0
+            self._update_state()
+            lp_hook_changed()
+            update_legacy_lines()
 
     property set_frame_local_trace:
         def __get__(self):
@@ -797,6 +1018,12 @@ cdef class LineProfiler(_LineProfilerBase):
                 If other instances already exist, the value is inherited
                 therefrom.
 
+            Only the frames which are traced get the events: on Python
+            3.10 and 3.11, those of code which no active profiler
+            profiles run untraced (unless :py:attr:`.wrap_trace` is
+            true, Cython code is profiled, or a profile function is set,
+            see :py:func:`sys.setprofile`), so their
+            :py:attr:`~frame.f_trace` is left as it is.
             See the :ref:`caveats <warning-trace-caveats>` and also the
             :ref:`extra explanation <note-set_frame_local_trace>`.
 
@@ -1076,10 +1303,12 @@ cdef class LineProfiler(_LineProfilerBase):
         for lineno in linenos:
             if entry.register_line(lineno):
                 new_linenos.append(lineno)
-        # The frames running the code may have had their line events
-        # turned off while it wasn't being profiled (with sys.monitoring,
-        # add_function() restarts the events instead)
-        restore_line_events()
+        # The code may be running untraced (or without line events), or
+        # be Cython code (see _LineProfilerManager._trace_all)
+        for manager in self._managers.values():
+            (<_LineProfilerManager>manager)._update_state()
+        lp_hook_changed()
+        update_legacy_lines()
         return new_linenos
 
     cpdef disable(self):
@@ -1139,6 +1368,20 @@ cdef inline bint is_profiled(
             if deref(instances)[j] == block.entries[i].profiler:
                 return True
     return False
+
+
+cdef int legacy_frame_tracing(PyObject *traceobj, PyObject *code) noexcept:
+    """
+    Whether the frame evaluation hook is to trace the frames of ``code``
+    on the thread whose :py:class:`_LineProfilerManager` is ``traceobj``
+    (see eval_frame_hook.h): if a profiler active on it profiles the
+    code, or if it is to trace all code (see
+    :py:attr:`_LineProfilerManager._trace_all`).
+    """
+    cdef _LineProfilerManager manager = <_LineProfilerManager><object>traceobj
+    if manager._trace_all:
+        return True
+    return is_profiled(get_block(<object>code), &manager._active)
 
 
 @cython.boundscheck(False)
@@ -1238,7 +1481,6 @@ cdef extern int legacy_trace_callback(
        https://github.com/python/cpython/blob/de2a4036/Include/cpython/\
 pystate.h#L16
     """
-    global _frame_lines_disabled
     cdef _LineProfilerManager manager_ = <_LineProfilerManager>manager
     cdef int result
     cdef int recursion_guard = manager_.recursion_guard
@@ -1264,18 +1506,11 @@ pystate.h#L16
         # the restoration with `sys.settrace()`
         if manager_._set_frame_local_trace:
             set_local_trace(<PyObject *>manager_, py_frame)
-        # If the code isn't being profiled, don't generate line events for
-        # the frame at all (unless the wrapped callbacks may need them)
-        # Note: this is also the event for resuming a generator or
-        # coroutine, whose code may have become profiled since its line
-        # events were turned off
-        if not manager_._wrap_trace:
+        # (Profiled code may not have local line events yet, see
+        # update_legacy_lines())
+        if _legacy_lines_localized:
             code = <PyObject *>PyFrame_GetCode(py_frame)
-            if is_profiled(get_block(<object>code), &manager_._active):
-                c_enable_line_events(py_frame, <PyObject *>manager_)
-            else:
-                c_disable_line_events(py_frame)
-                _frame_lines_disabled = True
+            localize_lines(<object>code)
             Py_XDECREF(code)
     elif what == PyTrace_LINE or what == PyTrace_RETURN:
         code = <PyObject *>PyFrame_GetCode(py_frame)

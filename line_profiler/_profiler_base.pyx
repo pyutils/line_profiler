@@ -309,6 +309,7 @@ datamodel.html#user-defined-functions
         else:  # Cython functions have empty/zero bytecodes
             if CANNOT_LINE_TRACE_CYTHON:
                 return
+            self._profiles_cython = True
 
             from line_profiler.line_profiler import get_code_block
 
