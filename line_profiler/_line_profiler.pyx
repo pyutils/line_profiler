@@ -15,6 +15,7 @@ Ignore:
 """
 from collections.abc import Callable
 from functools import wraps
+import os
 import sys
 cimport cython
 from cython.operator cimport dereference as deref
@@ -33,7 +34,8 @@ import weakref
 from warnings import warn
 
 from line_profiler._diagnostics import (
-    WRAP_TRACE, SET_FRAME_LOCAL_TRACE, USE_LEGACY_TRACE, USE_TSC
+    WRAP_TRACE, SET_FRAME_LOCAL_TRACE, USE_LEGACY_TRACE, USE_TSC,
+    _CLOCKSOURCE_FILE,
 )
 
 from ._profile_data cimport (
@@ -144,12 +146,68 @@ cdef extern from "timers.c":
     PY_LONG_LONG hpTimer()
     double hpTimerUnit()
     double hpTimerTicksToUnits()
-    int hpTimerInit(int allow_tsc)
+    int hpTimerInit(int allow_tsc, const char *clocksource_file)
+    int hpTimerIsReliable()
+    int LP_TSC_USED
+    int LP_TSC_DISALLOWED
+    int LP_TSC_UNSUPPORTED
+    int LP_TSC_NOT_CLOCKSOURCE
+    int LP_TSC_CALIBRATION_FAILED
 
-# Whether the timer is the CPU's timestamp counter (see timers.c), in
-# which case the raw timings are in ticks, and are converted to
-# hpTimerUnit()s in the views of the data (e.g. LineProfiler.get_stats())
-USING_TSC = bool(hpTimerInit(USE_TSC))
+cdef bytes _clocksource_file = (
+    os.fsencode(_CLOCKSOURCE_FILE) if _CLOCKSOURCE_FILE else None)
+cdef dict _TSC_STATUSES = {
+    LP_TSC_USED: 'used',
+    LP_TSC_DISALLOWED: 'disallowed',
+    LP_TSC_UNSUPPORTED: 'unsupported',
+    LP_TSC_NOT_CLOCKSOURCE: 'not clocksource',
+    LP_TSC_CALIBRATION_FAILED: 'calibration failed'}
+
+
+cdef int init_timer() noexcept:
+    """
+    Choose the timer if it hasn't been yet (see ``hpTimerInit()`` in
+    ``timers.c``).
+
+    Returns:
+        Why the timer is or isn't the CPU's timestamp counter
+    """
+    cdef const char *clocksource_file = NULL
+    if _clocksource_file is not None:
+        clocksource_file = _clocksource_file
+    return hpTimerInit(USE_TSC, clocksource_file)
+
+
+def _tsc_status():
+    """
+    Returns:
+        Why the timer is or isn't the CPU's timestamp counter (TSC, see
+        ``timers.c``): ``'used'``; ``'disallowed'`` (by the environment
+        variable :envvar:`LINE_PROFILER_TSC`); ``'unsupported'`` (not
+        x86-64 Linux, or the TSC doesn't tick at a constant rate);
+        ``'not clocksource'`` (the kernel doesn't use it as its clock
+        source); or ``'calibration failed'`` (its frequency couldn't be
+        measured reliably)
+
+    Note:
+        The timer is chosen (and the TSC calibrated, which takes ~1.5ms)
+        when the first profiler is created (or this is called), rather
+        than when this module is imported.
+    """
+    return _TSC_STATUSES[init_timer()]
+
+
+def _using_tsc():
+    """
+    Returns:
+        Whether the timer is the CPU's timestamp counter (see
+        :py:func:`_tsc_status`), in which case the raw timings are in
+        ticks, and are converted to timer units (``hpTimerUnit()``) in
+        the views of the data (e.g. :py:meth:`LineProfiler.get_stats`)
+    """
+    return init_timer() == LP_TSC_USED
+
+
 HAVE_EVAL_FRAME_HOOK = bool(LP_HAVE_EVAL_FRAME_HOOK)
 
 
@@ -1080,6 +1138,20 @@ cdef class LineProfiler(_LineProfilerBase):
         two by supplying a suitable value to the environment variable
         :envvar:`LINE_PROFILER_CORE`.
 
+    .. _note-timer:
+
+    Note:
+        On x86-64 Linux, the timings are taken with the CPU's timestamp
+        counter (TSC), which is cheaper to read than
+        :c:func:`clock_gettime`, where the kernel uses it as its clock
+        source (it is calibrated, in ~1.5ms, when the first instance is
+        created).  To time with :c:func:`clock_gettime` instead, set the
+        environment variable :envvar:`LINE_PROFILER_TSC` to ``0`` (or
+        any of ``{'off', 'false', 'no'}``, case-insensitive).  If the
+        kernel stops using the TSC as its clock source while the
+        timings are taken, :py:meth:`.get_stats` warns that they may be
+        inaccurate.
+
     .. _note-wrap_trace:
 
     Note:
@@ -1253,6 +1325,8 @@ cdef class LineProfiler(_LineProfilerBase):
         self._manager._handle_enable_event(self)
 
     def __cinit__(self, *args, **kwargs):
+        # Choose the timer if it hasn't been yet (see `_tsc_status()`)
+        init_timer()
         self._ticks_to_units = hpTimerTicksToUnits()
 
     def __dealloc__(self):
@@ -1327,6 +1401,14 @@ cdef class LineProfiler(_LineProfilerBase):
             :py:class:`LineStats` object containing the timings.
         """
         cdef dict cmap = self.c_code_map
+
+        if not hpTimerIsReliable():
+            warn("The kernel has stopped using the CPU's timestamp "
+                 'counter (TSC) as its clock source, deeming it unstable; '
+                 'the timings, which were taken with the TSC, may be '
+                 'inaccurate (set the environment variable '
+                 'LINE_PROFILER_TSC=0 to profile without it, see '
+                 'LineProfiler)')
 
         all_entries = {}
         for code in self.code_hash_map:

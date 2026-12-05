@@ -3,6 +3,11 @@ Changes
 
 5.2.0
 -----
+* ENH: On x86-64 Linux, the timings are taken with the CPU's timestamp
+  counter (TSC), which is cheaper to read than ``clock_gettime()``, where
+  the kernel uses it as its clock source; it is calibrated when the first
+  profiler is created.  Set the environment variable
+  ``LINE_PROFILER_TSC=0`` to time with ``clock_gettime()`` instead
 * ENH: Reduced the overhead of the ``sys.monitoring`` callbacks (Python
   3.12+) by looking up the event IDs once at import instead of on every
   event, and only building the arguments for wrapped callbacks when

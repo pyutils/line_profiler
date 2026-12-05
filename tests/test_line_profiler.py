@@ -5,6 +5,7 @@ import functools
 import gc
 import inspect
 import io
+import json
 import os
 import pickle
 import subprocess
@@ -2471,7 +2472,9 @@ def test_timer_accuracy(use_tsc):
     Note:
         Allowing the timestamp counter doesn't mean it is used (see
         `hpTimerInit()` in `timers.c`), and the test is skipped if it
-        isn't (since it would just test the other timer again).
+        isn't supported or isn't the kernel's clock source (since it
+        would just test the other timer again), but fails if it couldn't
+        be calibrated.
     """
     script = textwrap.dedent('''
     import os
@@ -2479,13 +2482,17 @@ def test_timer_accuracy(use_tsc):
     import time
     from line_profiler import LineProfiler, _line_profiler
 
-    print(_line_profiler.USING_TSC, flush=True)
+    print(_line_profiler._tsc_status(), flush=True)
 
     def sleeper(cpus, delay):
+        slept = 0
         for cpu in cpus:
             if cpu is not None:
                 os.sched_setaffinity(0, {cpu})
+            start = time.perf_counter()
             time.sleep(delay)
+            slept += time.perf_counter() - start
+        return slept
 
     cpus = [None]
     if hasattr(os, 'sched_getaffinity'):
@@ -2496,23 +2503,108 @@ def test_timer_accuracy(use_tsc):
     prof = LineProfiler(sleeper)
     with prof:
         start = time.perf_counter()
-        sleeper(cpus, delay)
+        slept = sleeper(cpus, delay)
         wall = time.perf_counter() - start
     stats = prof.get_stats()
     (timings,) = stats.timings.values()
-    times = [t * stats.unit for _, _, t in timings]
-    assert all(t >= 0 for t in times), times
-    total = sum(times)
+    times = {lineno: t * stats.unit for lineno, _, t in timings}
+    assert all(t >= 0 for t in times.values()), times
+    total = sum(times.values())
     assert .9 * delay * len(cpus) <= total <= 1.1 * wall + .005, (
         total, wall)
+    # The `time.sleep()` line is timed within microseconds of what
+    # `time.perf_counter()` measures around it (which a miscalibrated
+    # timestamp counter would be off from by as much as it is)
+    sleeps = times[sleeper.__code__.co_firstlineno + 6]
+    assert abs(sleeps / slept - 1) < .01, (sleeps, slept)
     ''')
     env = {**os.environ, 'LINE_PROFILER_TSC': use_tsc}
     proc = subprocess.run([sys.executable, '-c', script], env=env,
                           capture_output=True, text=True)
-    using_tsc = proc.stdout.split('\n', 1)[0].strip()
-    if use_tsc == '1' and using_tsc == 'False':
-        pytest.skip('the timestamp counter is not used on this machine '
-                    '(it needs a Linux x86-64 build, a constant-rate TSC, '
-                    "and 'tsc' as the kernel's clock source)")
+    status = proc.stdout.split('\n', 1)[0].strip()
+    if use_tsc == '1' and status in ('unsupported', 'not clocksource'):
+        pytest.skip(f'the timestamp counter is not used on this machine '
+                    f'({status}: it needs a Linux x86-64 build, a '
+                    f"constant-rate TSC, and 'tsc' as the kernel's clock "
+                    f'source)')
     assert proc.returncode == 0, proc.stderr
-    assert using_tsc == ('False' if use_tsc == '0' else 'True')
+    assert status == ('disallowed' if use_tsc == '0' else 'used')
+
+
+@pytest.mark.parametrize(
+    ('use_tsc', 'clocksource', 'status'),
+    [('1', 'tsc', 'used'),
+     # The kernel doesn't trust the TSC to begin with
+     ('1', 'hpet', 'not clocksource'),
+     ('0', 'tsc', 'disallowed')])
+def test_clocksource_change(tmp_path, use_tsc, clocksource, status):
+    """
+    Test that the timestamp counter is only used if it is the kernel's
+    clock source when the first profiler is created (not when
+    line_profiler is imported), and that `LineProfiler.get_stats()` warns
+    that the timings may be inaccurate if the kernel has since stopped
+    using it, but not if that can't be told (with a stand-in for the file
+    giving the clock source, see `clocksource_is_tsc()` in `timers.c`).
+    """
+    script = textwrap.dedent('''
+    import json
+    import os
+    import sys
+    import warnings
+    from line_profiler import LineProfiler, _line_profiler
+
+    path = os.environ['_LINE_PROFILER_CLOCKSOURCE_FILE']
+
+    def set_clocksource(clocksource):
+        with open(path, 'w') as f:
+            f.write(clocksource + '\\n')
+
+    def func():
+        return 1
+
+    def get_warnings(prof):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter('always')
+            stats = prof.get_stats()
+        (timings,) = stats.timings.values()
+        assert sum(nhits for _, nhits, _ in timings) == 1, timings
+        return [str(w.message) for w in record]
+
+    set_clocksource(sys.argv[1])
+    prof = LineProfiler(func)
+    status = _line_profiler._tsc_status()
+    with prof:
+        func()
+    before = get_warnings(prof)
+    set_clocksource('hpet')  # The kernel switches to another clock source
+    after = get_warnings(prof)
+    still_used = _line_profiler._using_tsc()  # (The timer isn't switched)
+    os.remove(path)  # (So that it can't be told anymore)
+    unknown = get_warnings(prof)
+    print(json.dumps([status, still_used, before, after, unknown]))
+    ''')
+    clocksource_file = tmp_path / 'current_clocksource'
+    # (What it says when line_profiler is imported doesn't matter)
+    clocksource_file.write_text('hpet\n' if clocksource == 'tsc' else 'tsc\n')
+    env = {**os.environ, 'LINE_PROFILER_TSC': use_tsc,
+           '_LINE_PROFILER_CLOCKSOURCE_FILE': str(clocksource_file)}
+    proc = subprocess.run(
+        [sys.executable, '-c', script, clocksource], env=env,
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    actual_status, still_used, before, after, unknown = json.loads(
+        proc.stdout)
+    if actual_status == 'unsupported' and status != 'disallowed':
+        pytest.skip('the timestamp counter is not supported on this '
+                    'machine (it needs a Linux x86-64 build and a '
+                    'constant-rate TSC)')
+    assert actual_status == status
+    assert still_used == (status == 'used')
+    assert before == []
+    assert unknown == []
+    if status == 'used':
+        assert len(after) == 1, after
+        assert 'clock source' in after[0], after
+        assert 'LINE_PROFILER_TSC=0' in after[0], after
+    else:
+        assert after == []

@@ -94,6 +94,10 @@ WRAP_TRACE = _boolean_environ('LINE_PROFILER_WRAP_TRACE')
 # Whether to time with the CPU's timestamp counter where it's reliable
 # (see line_profiler/timers.c)
 USE_TSC = _boolean_environ('LINE_PROFILER_TSC', default=True)
+# For testing only: a stand-in for the file giving the kernel's clock
+# source, which the timestamp counter is only used with (see
+# line_profiler/timers.c)
+_CLOCKSOURCE_FILE = os.environ.get('_LINE_PROFILER_CLOCKSOURCE_FILE') or None
 SET_FRAME_LOCAL_TRACE = _boolean_environ('LINE_PROFILER_SET_FRAME_LOCAL_TRACE')
 _MUST_USE_LEGACY_TRACE = not isinstance(
     getattr(sys, 'monitoring', None), ModuleType
