@@ -2306,6 +2306,53 @@ def test_eval_frame_function_reset(tracing_core, no_wrap_trace):
     assert get_tagged_line_stats(prof, profiled)[0]['return'][0] == 7
 
 
+def test_eval_frame_function_reset_root_cframe():
+    """
+    Test that the frame evaluation hook stopping when the default frame
+    evaluation function is set again (see
+    :py:func:`test_eval_frame_function_reset`) doesn't make it write past
+    the root of the thread's chain of `CFrame`s (whose `.previous` CPython
+    3.10 leaves uninitialized: here, filled with garbage by the debug
+    memory allocator).
+    """
+    if not _line_profiler.HAVE_EVAL_FRAME_HOOK:
+        pytest.skip('no frame evaluation hook')
+    script = textwrap.dedent('''
+    import ctypes
+    from line_profiler import LineProfiler
+
+    api = ctypes.pythonapi
+    default = ctypes.cast(api._PyEval_EvalFrameDefault,
+                          ctypes.c_void_p).value
+    get_interp = ctypes.PYFUNCTYPE(ctypes.c_void_p)(
+        ('PyInterpreterState_Get', api))
+    set_eval_frame = ctypes.PYFUNCTYPE(
+        None, ctypes.c_void_p, ctypes.c_void_p)(
+        ('_PyInterpreterState_SetEvalFrameFunc', api))
+
+    def profiled():
+        return 1
+
+    def reset():
+        set_eval_frame(get_interp(), default)
+
+    def unprofiled():
+        reset()  # (The hook stops when it returns)
+        return profiled()
+
+    prof = LineProfiler(profiled, wrap_trace=False)
+    with prof:
+        assert unprofiled() == 1
+    (timings,) = prof.get_stats().timings.values()
+    print(sum(nhits for _, nhits, _ in timings))
+    ''')
+    env = {**os.environ, 'PYTHONMALLOC': 'debug'}
+    proc = subprocess.run([sys.executable, '-c', script], env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == '1'
+
+
 def test_chained_eval_frame_function(tmp_path):
     """
     Test that, with the legacy trace system, profiling works while another

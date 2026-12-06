@@ -126,9 +126,14 @@ lp_hook_bypass(void)
         cframe = tstate->cframe;
         /* (During a trace call, CPython restores the innermost one
          * afterwards) */
-        if (tstate->tracing) cframe = cframe->previous;
+        if (tstate->tracing && cframe != &tstate->root_cframe) {
+            cframe = cframe->previous;
+        }
         for (; cframe != NULL; cframe = cframe->previous) {
             cframe->use_tracing = LP_TRACING;
+            /* (Up to the thread's root one, whose `.previous` CPython 3.10
+             * leaves uninitialized) */
+            if (cframe == &tstate->root_cframe) break;
         }
     }
 }
