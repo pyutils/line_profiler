@@ -149,13 +149,28 @@ lp_hook_stopped(PyThreadState *tstate)
 static PyObject *
 lp_eval_frame(PyThreadState *tstate, lp_frame_t *frame, int throwflag)
 {
+    if (lp_hook_users == 0) {
+        _PyFrameEvalFunction prev = lp_prev_eval_frame
+            ? lp_prev_eval_frame
+            : _PyEval_EvalFrameDefault;
+
+        if (_PyInterpreterState_GetEvalFrameFunc(tstate->interp)
+                == lp_eval_frame) {
+            _PyInterpreterState_SetEvalFrameFunc(tstate->interp, prev);
+            lp_hook_in_chain = 0;
+        }
+
+        return prev(tstate, frame, throwflag);
+    }
+
     lp_cframe_t *cframe = tstate->cframe;
     unsigned long epoch = lp_hook_epoch;
     int applies = lp_hook_applies(tstate), caller_tracing = 0;
     PyObject *result;
 #   ifdef LP_MAX_HOOKED_DEPTH
-    if (applies && (tstate->recursion_limit - tstate->recursion_remaining
-                    > LP_MAX_HOOKED_DEPTH)) {
+    if (!lp_hook_bypassed
+            && (tstate->recursion_limit - tstate->recursion_remaining
+                > LP_MAX_HOOKED_DEPTH)) {
         lp_hook_bypass();
         applies = 0;
     }

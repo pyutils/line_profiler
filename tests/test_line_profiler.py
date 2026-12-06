@@ -2313,17 +2313,29 @@ def test_chained_eval_frame_function(tmp_path):
     eval_frame_hook.h) is set (here: the hook of a copy of line_profiler's
     extension module, standing in for e.g. a JIT compiler's), also after
     stopping and starting again (when the hook mustn't in turn call that
-    function, which would make them call each other endlessly).
+    function, which would make them call each other endlessly); and that
+    the original frame evaluation function is set again in the end, also
+    if that function sets the hook again when removed.
     """
     if not _line_profiler.HAVE_EVAL_FRAME_HOOK:
         pytest.skip('no frame evaluation hook')
     script = textwrap.dedent('''
+    import ctypes
     import importlib.util
     import os
     import shutil
     import sys
     from line_profiler import _line_profiler as a
 
+    get_interp = ctypes.PYFUNCTYPE(ctypes.c_void_p)(
+        ('PyInterpreterState_Get', ctypes.pythonapi))
+    get_eval_frame = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(
+        ('_PyInterpreterState_GetEvalFrameFunc', ctypes.pythonapi))
+
+    def eval_frame():
+        return get_eval_frame(get_interp())
+
+    original = eval_frame()
     copy = shutil.copy(a.__file__, sys.argv[1])
     spec = importlib.util.spec_from_file_location(a.__name__, copy)
     b = importlib.util.module_from_spec(spec)
@@ -2342,10 +2354,17 @@ def test_chained_eval_frame_function(tmp_path):
     prof_a.enable()
     prof_b.enable()  # (Its hook calls that of `prof_a`)
     prof_a.disable()
+    assert other() == 2
     prof_a.enable()
     assert func() == 1
     prof_a.disable()
-    prof_b.disable()
+    prof_b.disable()  # (Sets the hook of `prof_a` again)
+    # (Which removes itself when evaluating this call's frame)
+    assert eval_frame() == original
+    with prof_a:
+        assert eval_frame() != original
+        assert func() == 1
+    assert eval_frame() == original
     (timings,) = prof_a.get_stats().timings.values()
     print(sum(nhits for _, nhits, _ in timings))
     ''')
@@ -2353,18 +2372,20 @@ def test_chained_eval_frame_function(tmp_path):
     proc = subprocess.run([sys.executable, '-c', script, str(copy)],
                           capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == '1'
+    assert proc.stdout.strip() == '2'
 
 
-@pytest.mark.parametrize('profiled', [False, True])
+@pytest.mark.parametrize('where', ['profiled', 'unprofiled', 'other_thread'])
 @pytest.mark.parametrize('core', ['legacy', 'new'])
-def test_deep_recursion(core, profiled):
+def test_deep_recursion(core, where):
     """
     Test that recursing deeper than the default recursion limit allows
     while profiling doesn't overflow the C stack where it otherwise
     wouldn't (on Python 3.11, where Python calls are evaluated without C
     recursion, except while a frame evaluation function is set, see
-    eval_frame_hook.h).
+    eval_frame_hook.h): in profiled code, in unprofiled code, or on another
+    thread (which the legacy trace system doesn't trace, having started
+    before profiling); and that profiling works afterwards.
     """
     if sys.version_info < (3, 11):
         pytest.skip('Python calls take up C stack on Python < 3.11')
@@ -2372,28 +2393,39 @@ def test_deep_recursion(core, profiled):
         pytest.skip('no sys.monitoring')
     script = textwrap.dedent(f'''
     import sys
+    from concurrent.futures import ThreadPoolExecutor
     from line_profiler import LineProfiler
 
     def recurse(n):
         return recurse(n - 1) + 1 if n else 0
 
-    def unrelated():
+    def after():
         pass
 
     depth = 50000
     sys.setrecursionlimit(2 * depth)
-    prof = LineProfiler(recurse if {profiled} else unrelated,
-                        wrap_trace=False)
-    with prof:
-        assert recurse(depth) == depth
-    (timings,) = prof.get_stats().timings.values()
-    print(sum(nhits for _, nhits, _ in timings))
+    where = {where!r}
+    prof = LineProfiler(after, wrap_trace=False)
+    if where == 'profiled':
+        prof.add_function(recurse)
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(int).result()  # (Starts the thread)
+        with prof:
+            if where == 'other_thread':
+                assert pool.submit(recurse, depth).result() == depth
+            else:
+                assert recurse(depth) == depth
+            after()
+    print(*sorted(f'{{name}}={{sum(nhits for _, nhits, _ in timings)}}'
+                  for (_, _, name), timings
+                  in prof.get_stats().timings.items()))
     ''')
     env = {**os.environ, 'LINE_PROFILER_CORE': core}
     proc = subprocess.run([sys.executable, '-c', script], env=env,
                           capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    assert proc.stdout.strip() == ('50001' if profiled else '0')
+    expected = 'after=1' + (' recurse=50001' if where == 'profiled' else '')
+    assert proc.stdout.strip() == expected
 
 
 def test_tool_ids_during_profiling(monkeypatch, no_wrap_trace):
