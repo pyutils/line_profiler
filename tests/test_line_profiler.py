@@ -5,10 +5,12 @@ import functools
 import gc
 import inspect
 import io
+import json
 import os
 import pickle
 import subprocess
 import sys
+import sysconfig
 import textwrap
 import time
 import types
@@ -208,6 +210,22 @@ def tracing_core(request, monkeypatch):
                     f'{".".join(str(v) for v in sys.version_info[:2])}')
     monkeypatch.setattr(_line_profiler, 'USE_LEGACY_TRACE', use_legacy)
     return request.param
+
+
+@pytest.fixture
+def no_wrap_trace():
+    """
+    Run the test with `wrap_trace` false (which, being shared by all the
+    profilers, would otherwise be inherited from the tests run before, or
+    from `LINE_PROFILER_WRAP_TRACE`), restoring it afterwards.
+    """
+    prof = LineProfiler()
+    wrap_trace = prof.wrap_trace
+    prof.wrap_trace = False
+    try:
+        yield
+    finally:
+        prof.wrap_trace = wrap_trace
 
 
 class _Sleeper:
@@ -463,6 +481,44 @@ def test_time_between_calls_not_recorded(tracing_core, exit_via):
     # Each line run is hit once per call
     assert {nhits for _, nhits, _ in timings} == {4}
     assert sum(t for _, _, t in timings) * stats.unit < delay
+
+
+def test_last_time_per_thread(tracing_core):
+    """
+    Test that `LineProfiler.c_last_time` only gives a mapping on the
+    threads which have run profiled code (or disabled the profiler), and
+    still does after the records of the frames which ran it are dropped
+    on their exit.
+    """
+    import threading
+
+    def func():
+        return 1
+
+    def get_last_time():
+        try:
+            return prof.c_last_time
+        except KeyError:
+            return None
+
+    def worker():
+        prof.enable()
+        try:
+            last_times.append(get_last_time())
+            func()
+            last_times.append(get_last_time())
+        finally:
+            prof.disable()
+
+    prof = LineProfiler(func)
+    last_times = []
+    with prof:
+        func()
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        assert get_last_time() == {}
+    assert last_times == [None, {}]
 
 
 def test_code_extra_slots_exhausted(tracing_core):
@@ -1758,3 +1814,914 @@ def test_load_stats_files(legacy, n):
         stats_read = LineStats.from_files(*files)
     assert isinstance(stats_read, LineStats)
     assert stats_read == stats_combined
+
+
+# -------------------------------------------------------------------- #
+#     The native profiling data (line storage, registry, timer)        #
+# -------------------------------------------------------------------- #
+
+
+def _total_hits(prof, func):
+    timings = prof.get_stats().timings
+    return sum(nhits for _, nhits, _ in
+               timings.get(_line_profiler.label(func.__code__), []))
+
+
+def _exec_tagged(source, first_lineno, filename):
+    """
+    Compile ``source`` as if it started at line ``first_lineno`` of
+    ``filename``, and return its namespace and the line numbers of its
+    lines tagged with ``# <tag>``.
+    """
+    namespace = {}
+    code = compile('\n' * (first_lineno - 1) + source, filename, 'exec')
+    exec(code, namespace)
+    tags = {line.rsplit('# ', 1)[1].strip(): first_lineno + i
+            for i, line in enumerate(source.splitlines()) if '# ' in line}
+    return namespace, tags
+
+
+def test_line_storage_far_down_in_file(tracing_core):
+    """
+    Test that the profiling data of functions far down in a source file
+    takes space proportional to their number of lines (not to their line
+    numbers, since `PyCode_Addr2Line()` gives -1 for the bytecode without
+    a line, e.g. padding, exception handling and generators), and that it
+    takes space proportional to the number of lines even when the lines
+    are far apart.
+    """
+    first = 1_000_000
+    source = (
+        'def plain(n):\n'
+        '    return n + 1  # plain\n'
+        '\n'
+        'def guarded(n):\n'
+        '    try:\n'
+        '        return 1 // n  # divide\n'
+        '    except ZeroDivisionError:\n'
+        '        return 0  # zero\n'
+        '\n'
+        'def gen(n):\n'
+        '    for i in range(n):\n'
+        '        yield i  # yield\n'
+        '\n'
+        'def gappy(n):\n'
+        '    x = n  # start\n'
+        '    s = """\n'
+        + '\n' * 20_000 +
+        '"""\n'
+        '    return x + len(s)  # end\n')
+    namespace, tags = _exec_tagged(source, first, '<far down>')
+    funcs = [namespace[name] for name in ('plain', 'guarded', 'gen', 'gappy')]
+    prof = LineProfiler(*funcs)
+    plain, guarded, gen, gappy = funcs
+    with prof:
+        assert plain(1) == 2
+        assert guarded(0) == 0
+        assert guarded(1) == 1
+        assert list(gen(3)) == [0, 1, 2]
+        assert gappy(1) == 20_002
+    slots, ndense = prof._line_slots
+    assert slots < 100, slots
+    # The functions with contiguous lines use a table, the other a
+    # sorted vector
+    assert ndense == 3
+    hits = {lineno: nhits for timings in prof.get_stats().timings.values()
+            for lineno, nhits, _ in timings}
+    assert {tag: hits.get(lineno, 0) for tag, lineno in tags.items()} == {
+        'plain': 1, 'divide': 2, 'zero': 1, 'yield': 3, 'start': 1, 'end': 1}
+
+
+def test_line_index_rebuilt(tracing_core):
+    """
+    Test that the line index of a profiler's data for a code block is
+    rebuilt when lines are registered below its first line, and switched
+    to a sorted vector when they are too far apart, by adding to the
+    profiler copies of a profiled function moved up and down the file
+    (which have the same bytecode, and thus share the data).
+    """
+    namespace, tags = _exec_tagged(
+        'def func(n):\n'
+        '    x = n + 1  # add\n'
+        '    return x  # return\n', 1000, '<twins>')
+    func = namespace['func']
+    prof = LineProfiler(func)  # Pads the bytecode
+    code = func.__code__
+    funcs = [func]
+
+    def add_twin(shift):
+        twin_code = code.replace(co_firstlineno=code.co_firstlineno + shift)
+        twin = types.FunctionType(twin_code, {})
+        prof.add_function(twin)
+        assert twin.__code__.co_code == code.co_code
+        funcs.append(twin)
+        return prof._line_slots
+
+    # There's only one block, so one table or none
+    _, ndense = prof._line_slots
+    assert ndense == 1
+    # Below the first line: the table is rebuilt
+    _, ndense = add_twin(-10)
+    assert ndense == 1
+    # Far below the last line: switched to a sorted vector
+    slots, ndense = add_twin(5000)
+    assert ndense == 0
+    assert slots < 100, slots
+    with prof:
+        for f in funcs:
+            assert f(1) == 2
+    timings = prof.get_stats().timings
+    for f, shift in zip(funcs, [0, -10, 5000]):
+        hits = {lineno: nhits for lineno, nhits, _ in
+                timings[_line_profiler.label(f.__code__)]}
+        assert hits == {tags['add'] + shift: 1, tags['return'] + shift: 1}
+
+
+def test_add_function_during_execution(tracing_core):
+    """
+    Test that the lines run by the frames of a function after it is
+    added to an active profiler are recorded, even if the frames were
+    started before (with the legacy trace system, the frames of
+    unprofiled code aren't traced).
+    """
+    def unrelated():
+        pass
+
+    prof = LineProfiler(unrelated)
+
+    def recurse(n):
+        if n:  # check
+            recurse(n - 1)  # call
+        else:
+            prof.add_function(recurse)  # add
+        return n  # return
+
+    # Pad the bytecode now, so that adding it later doesn't replace the
+    # code object of the running frames
+    LineProfiler().add_function(recurse)
+    code = recurse.__code__
+    with prof:
+        recurse(3)
+    assert recurse.__code__ is code
+    line_stats, _ = get_tagged_line_stats(prof, recurse)
+    # All four frames run the last line after recurse() is added
+    assert line_stats['return'][0] == 4
+
+
+def test_add_suspended_generator(tracing_core):
+    """
+    Test that the lines run by a suspended generator after its function
+    is added to an active profiler are recorded.
+    """
+    def unrelated():
+        pass
+
+    def gen():
+        yield 1  # first
+        yield 2  # second
+
+    prof = LineProfiler(unrelated)
+    LineProfiler().add_function(gen)  # (Pad the bytecode now; see above)
+    with prof:
+        g = gen()
+        assert next(g) == 1
+        prof.add_function(gen)
+        assert next(g) == 2
+    line_stats, _ = get_tagged_line_stats(prof, gen)
+    assert line_stats['second'][0] == 1
+
+
+def test_enable_profiler_during_execution(tracing_core):
+    """
+    Test that the lines run by a frame after a profiler profiling its
+    function is enabled are recorded, when the frame was started while
+    another profiler was active.
+    """
+    def unrelated():
+        pass
+
+    prof_a = LineProfiler(unrelated)
+    prof_b = LineProfiler()
+
+    def outer():
+        prof_b.enable_by_count()  # enable
+        x = 1  # after
+        prof_b.disable_by_count()  # disable
+        return x
+
+    prof_b.add_function(outer)
+    with prof_a:
+        assert outer() == 1
+    line_stats, _ = get_tagged_line_stats(prof_b, outer)
+    assert line_stats['after'][0] == 1
+
+
+def test_frame_trace_lines_untouched(monkeypatch):
+    """
+    Test that, with the legacy trace system, profiling doesn't turn off
+    the line events of frames (whether their code is profiled by an
+    active profiler on their thread, an inactive one, or one active on
+    another thread), and only records those of the active profilers.
+    """
+    import threading
+
+    monkeypatch.setattr(_line_profiler, 'USE_LEGACY_TRACE', True)
+
+    def unrelated():
+        pass
+
+    def other():
+        pass
+
+    prof_a = LineProfiler(unrelated)
+    prof_b = LineProfiler()
+    prof_c = LineProfiler()
+    trace_lines = {}
+
+    def enable_c():
+        with prof_c:
+            pass
+
+    def worker():
+        frame = sys._getframe()
+        trace_lines['started'] = frame.f_trace_lines
+        # Adding a function to the active profiler
+        prof_a.add_function(other)
+        trace_lines['added'] = frame.f_trace_lines
+        # Enabling a profiler of worker() on another thread
+        thread = threading.Thread(target=enable_c)
+        thread.start()
+        thread.join()
+        trace_lines['other thread'] = frame.f_trace_lines
+        # Enabling a profiler of worker() on this thread
+        prof_b.enable_by_count()
+        trace_lines['enabled'] = frame.f_trace_lines
+        x = 1  # after
+        prof_b.disable_by_count()
+        return x
+
+    prof_b.add_function(worker)
+    prof_c.add_function(worker)
+    with prof_a:
+        assert worker() == 1
+    assert trace_lines == {
+        'started': True, 'added': True, 'other thread': True,
+        'enabled': True}
+    line_stats, _ = get_tagged_line_stats(prof_b, worker)
+    assert line_stats['after'][0] == 1
+    assert _total_hits(prof_c, worker) == 0
+
+
+def test_trace_restored_after_profiling(tracing_core, no_wrap_trace):
+    """
+    Test that other trace functions get the line events of the frames
+    started while profiling (whose code wasn't profiled) after profiling
+    stops, both in suspended generators and in running frames.
+    """
+    def gen():
+        yield 1
+        x = 2  # gen
+        yield x
+
+    events = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code in (gen.__code__, worker.__code__):
+            events.append((frame.f_code.co_name, event))
+        return tracer
+
+    def worker(prof):
+        prof.disable_by_count()
+        frame = sys._getframe()
+        previous = sys.gettrace()
+        frame.f_trace = tracer
+        sys.settrace(tracer)
+        try:
+            x = 1  # worker
+        finally:
+            sys.settrace(previous)
+        return frame.f_trace_lines
+
+    g = gen()
+    prof = LineProfiler()
+    with prof:
+        next(g)
+    previous = sys.gettrace()
+    sys.settrace(tracer)
+    try:
+        assert next(g) == 2
+    finally:
+        sys.settrace(previous)
+    assert ('gen', 'line') in events
+
+    prof.enable_by_count()
+    assert worker(prof)
+    assert ('worker', 'line') in events
+
+
+def test_profiled_called_from_unprofiled_code(tracing_core):
+    """
+    Test that the profiled functions called from unprofiled code (also
+    via C code, and as generators) are profiled.
+    """
+    def square(x):
+        return x * x  # square
+
+    def gen(n):
+        for i in range(n):
+            yield i  # yield
+
+    def unprofiled():
+        total = square(2) + sum(map(square, range(3)))
+        total += sorted([3, 1, 2], key=square)[0]
+        return total + sum(gen(3))
+
+    prof = LineProfiler(square, gen)
+    with prof:
+        assert unprofiled() == 4 + 5 + 1 + 3
+    assert get_tagged_line_stats(prof, square)[0]['square'][0] == 7
+    assert get_tagged_line_stats(prof, gen)[0]['yield'][0] == 3
+
+
+def test_unprofiled_frames_untraced(monkeypatch, no_wrap_trace):
+    """
+    Test that, with the legacy trace system and the frame evaluation
+    hook, the frames of unprofiled code aren't traced at all.
+    """
+    if not _line_profiler.HAVE_EVAL_FRAME_HOOK:
+        pytest.skip('no frame evaluation hook')
+    monkeypatch.setattr(_line_profiler, 'USE_LEGACY_TRACE', True)
+
+    def unrelated():
+        pass
+
+    def unprofiled():
+        # (Set to the manager by the trace callback, if called)
+        return sys._getframe().f_trace
+
+    prof = LineProfiler(unrelated)
+    set_frame_local_trace = prof.set_frame_local_trace
+    prof.set_frame_local_trace = True
+    try:
+        with prof:
+            assert unprofiled() is None
+    finally:
+        prof.set_frame_local_trace = set_frame_local_trace
+
+
+def test_other_tracer_during_profiling(monkeypatch, no_wrap_trace):
+    """
+    Test that, with the legacy trace system, a trace function set while
+    profiling gets the line events of unprofiled code (which aren't
+    generated while line_profiler's is the only trace function, see
+    eval_frame_hook.h and c_trace_callbacks.c), and that on Python 3.12+
+    no sys.monitoring tool ID stays claimed for that.
+    """
+    monkeypatch.setattr(_line_profiler, 'USE_LEGACY_TRACE', True)
+    mon = getattr(sys, 'monitoring', None)
+
+    def profiled():
+        return 1
+
+    def unprofiled():
+        x = 1
+        return x
+
+    lines = []
+
+    def tracer(frame, event, arg):
+        if frame.f_code is unprofiled.__code__ and event == 'line':
+            lines.append(frame.f_lineno - frame.f_code.co_firstlineno)
+        return tracer
+
+    def tools():
+        return [mon.get_tool(i) for i in range(6)] if mon else None
+
+    localized = _line_profiler._legacy_line_events_localized
+    before = tools()
+    traced_before = sys.gettrace() is not None
+    prof = LineProfiler(profiled)
+    with prof:
+        was_localized = localized()
+        assert tools() == before
+        unprofiled()
+        previous = sys.gettrace()
+        sys.settrace(tracer)
+        try:
+            assert not localized()
+            unprofiled()
+        finally:
+            sys.settrace(previous)
+        assert profiled() == 1
+        assert localized() == was_localized
+    assert lines == [1, 2]
+    assert _total_hits(prof, profiled) == 1
+    assert tools() == before
+    assert not localized()
+    if mon is not None and not (
+            traced_before or sysconfig.get_config_var('Py_GIL_DISABLED')):
+        # (Only if line_profiler's is the only trace function, and the
+        # build isn't free-threaded)
+        assert was_localized
+
+
+def test_tracing_decided_anew_in_frame_from_before(tracing_core,
+                                                   no_wrap_trace):
+    """
+    Test that the lines of a profiled frame are recorded after it calls
+    one which starts profiling, then changes what is profiled (with the
+    legacy trace system, the frame evaluation hook decides anew whether
+    to trace the frames it returns to, see eval_frame_hook.h, but these
+    two frames started before it was set).
+    """
+    def other():
+        pass
+
+    prof = LineProfiler()
+
+    class Session:
+        def __enter__(self):
+            prof.enable_by_count()
+            prof.add_callable(other)  # (Calls Python code)
+            return self
+
+        def __exit__(self, *_):
+            prof.disable_by_count()
+
+    def func():
+        with Session():
+            a = 1  # first
+            b = 2  # second
+        return a + b
+
+    prof.add_function(func)
+    assert func() == 3
+    line_stats, _ = get_tagged_line_stats(prof, func)
+    assert line_stats['first'][0] == 1
+    assert line_stats['second'][0] == 1
+
+
+def test_eval_frame_function_reset(tracing_core, no_wrap_trace):
+    """
+    Test that the profiled functions are profiled when called after the
+    default frame evaluation function is set again while profiling (e.g.
+    by a debugger), from a frame which the frame evaluation hook (see
+    eval_frame_hook.h) ran untraced, and that profiling works again
+    afterwards.
+    """
+    ctypes = pytest.importorskip('ctypes')
+    api = getattr(ctypes, 'pythonapi', None)
+    try:
+        default = ctypes.cast(api._PyEval_EvalFrameDefault,
+                              ctypes.c_void_p).value
+        get_interp = ctypes.PYFUNCTYPE(ctypes.c_void_p)(
+            ('PyInterpreterState_Get', api))
+        set_eval_frame = ctypes.PYFUNCTYPE(
+            None, ctypes.c_void_p, ctypes.c_void_p)(
+            ('_PyInterpreterState_SetEvalFrameFunc', api))
+    except AttributeError:
+        pytest.skip('no access to the frame evaluation function')
+
+    def profiled():
+        x = 1  # assign
+        return x  # return
+
+    def reset():
+        set_eval_frame(get_interp(), default)
+
+    def unprofiled():
+        reset()
+        for _ in range(3):
+            profiled()
+
+    prof = LineProfiler(profiled)
+    for sessions in 1, 2:
+        with prof:
+            unprofiled()
+        line_stats, _ = get_tagged_line_stats(prof, profiled)
+        assert line_stats['assign'][0] == 3 * sessions
+        assert line_stats['return'][0] == 3 * sessions
+    with prof:
+        profiled()
+    assert get_tagged_line_stats(prof, profiled)[0]['return'][0] == 7
+
+
+def test_eval_frame_function_reset_root_cframe():
+    """
+    Test that the frame evaluation hook stopping when the default frame
+    evaluation function is set again (see
+    :py:func:`test_eval_frame_function_reset`) doesn't make it write past
+    the root of the thread's chain of `CFrame`s (whose `.previous` CPython
+    3.10 leaves uninitialized: here, filled with garbage by the debug
+    memory allocator).
+    """
+    if not _line_profiler.HAVE_EVAL_FRAME_HOOK:
+        pytest.skip('no frame evaluation hook')
+    script = textwrap.dedent('''
+    import ctypes
+    from line_profiler import LineProfiler
+
+    api = ctypes.pythonapi
+    default = ctypes.cast(api._PyEval_EvalFrameDefault,
+                          ctypes.c_void_p).value
+    get_interp = ctypes.PYFUNCTYPE(ctypes.c_void_p)(
+        ('PyInterpreterState_Get', api))
+    set_eval_frame = ctypes.PYFUNCTYPE(
+        None, ctypes.c_void_p, ctypes.c_void_p)(
+        ('_PyInterpreterState_SetEvalFrameFunc', api))
+
+    def profiled():
+        return 1
+
+    def reset():
+        set_eval_frame(get_interp(), default)
+
+    def unprofiled():
+        reset()  # (The hook stops when it returns)
+        return profiled()
+
+    prof = LineProfiler(profiled, wrap_trace=False)
+    with prof:
+        assert unprofiled() == 1
+    (timings,) = prof.get_stats().timings.values()
+    print(sum(nhits for _, nhits, _ in timings))
+    ''')
+    env = {**os.environ, 'PYTHONMALLOC': 'debug'}
+    proc = subprocess.run([sys.executable, '-c', script], env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == '1'
+
+
+def test_chained_eval_frame_function(tmp_path):
+    """
+    Test that, with the legacy trace system, profiling works while another
+    frame evaluation function which calls the hook's (see
+    eval_frame_hook.h) is set (here: the hook of a copy of line_profiler's
+    extension module, standing in for e.g. a JIT compiler's), also after
+    stopping and starting again (when the hook mustn't in turn call that
+    function, which would make them call each other endlessly); and that
+    the original frame evaluation function is set again in the end, also
+    if that function sets the hook again when removed.
+    """
+    if not _line_profiler.HAVE_EVAL_FRAME_HOOK:
+        pytest.skip('no frame evaluation hook')
+    script = textwrap.dedent('''
+    import ctypes
+    import importlib.util
+    import os
+    import shutil
+    import sys
+    from line_profiler import _line_profiler as a
+
+    get_interp = ctypes.PYFUNCTYPE(ctypes.c_void_p)(
+        ('PyInterpreterState_Get', ctypes.pythonapi))
+    get_eval_frame = ctypes.PYFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(
+        ('_PyInterpreterState_GetEvalFrameFunc', ctypes.pythonapi))
+
+    def eval_frame():
+        return get_eval_frame(get_interp())
+
+    original = eval_frame()
+    copy = shutil.copy(a.__file__, sys.argv[1])
+    spec = importlib.util.spec_from_file_location(a.__name__, copy)
+    b = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(b)
+    sys.modules[a.__name__] = a
+    assert b is not a
+
+    def func():
+        return 1
+
+    def other():
+        return 2
+
+    prof_a = a.LineProfiler(func, wrap_trace=False)
+    prof_b = b.LineProfiler(other, wrap_trace=False)
+    prof_a.enable()
+    prof_b.enable()  # (Its hook calls that of `prof_a`)
+    prof_a.disable()
+    assert other() == 2
+    prof_a.enable()
+    assert func() == 1
+    prof_a.disable()
+    prof_b.disable()  # (Sets the hook of `prof_a` again)
+    # (Which removes itself when evaluating this call's frame)
+    assert eval_frame() == original
+    with prof_a:
+        assert eval_frame() != original
+        assert func() == 1
+    assert eval_frame() == original
+    (timings,) = prof_a.get_stats().timings.values()
+    print(sum(nhits for _, nhits, _ in timings))
+    ''')
+    copy = tmp_path / os.path.basename(_line_profiler.__file__)
+    proc = subprocess.run([sys.executable, '-c', script, str(copy)],
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == '2'
+
+
+@pytest.mark.parametrize('where', ['profiled', 'unprofiled', 'other_thread'])
+@pytest.mark.parametrize('core', ['legacy', 'new'])
+def test_deep_recursion(core, where):
+    """
+    Test that recursing deeper than the default recursion limit allows
+    while profiling doesn't overflow the C stack where it otherwise
+    wouldn't (on Python 3.11, where Python calls are evaluated without C
+    recursion, except while a frame evaluation function is set, see
+    eval_frame_hook.h): in profiled code, in unprofiled code, or on another
+    thread (which the legacy trace system doesn't trace, having started
+    before profiling); and that profiling works afterwards.
+    """
+    if sys.version_info < (3, 11):
+        pytest.skip('Python calls take up C stack on Python < 3.11')
+    if core == 'new' and not hasattr(sys, 'monitoring'):
+        pytest.skip('no sys.monitoring')
+    script = textwrap.dedent(f'''
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    from line_profiler import LineProfiler
+
+    def recurse(n):
+        return recurse(n - 1) + 1 if n else 0
+
+    def after():
+        pass
+
+    depth = 50000
+    sys.setrecursionlimit(2 * depth)
+    where = {where!r}
+    prof = LineProfiler(after, wrap_trace=False)
+    if where == 'profiled':
+        prof.add_function(recurse)
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(int).result()  # (Starts the thread)
+        with prof:
+            if where == 'other_thread':
+                assert pool.submit(recurse, depth).result() == depth
+            else:
+                assert recurse(depth) == depth
+            after()
+    print(*sorted(f'{{name}}={{sum(nhits for _, nhits, _ in timings)}}'
+                  for (_, _, name), timings
+                  in prof.get_stats().timings.items()))
+    ''')
+    env = {**os.environ, 'LINE_PROFILER_CORE': core}
+    proc = subprocess.run([sys.executable, '-c', script], env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    expected = 'after=1' + (' recurse=50001' if where == 'profiled' else '')
+    assert proc.stdout.strip() == expected
+
+
+def test_tool_ids_during_profiling(monkeypatch, no_wrap_trace):
+    """
+    Test that, with the legacy trace system on Python 3.12+, all the
+    sys.monitoring tool IDs are left free for other tools while profiling
+    (one is only claimed while code is re-instrumented, see
+    update_legacy_lines()), and that profiling works while they are all
+    taken.
+    """
+    mon = getattr(sys, 'monitoring', None)
+    if mon is None:
+        pytest.skip('no sys.monitoring')
+    monkeypatch.setattr(_line_profiler, 'USE_LEGACY_TRACE', True)
+
+    def first():
+        x = 1  # line
+        return x
+
+    def second():
+        x = 2  # line
+        return x
+
+    def tools():
+        return [mon.get_tool(i) for i in range(6)]
+
+    before = tools()
+    prof = LineProfiler(first, second)
+    with prof:
+        assert tools() == before
+        taken = [i for i in range(6) if mon.get_tool(i) is None]
+        for i in taken:
+            mon.use_tool_id(i, 'other tool')
+        try:
+            assert first() == 1
+        finally:
+            for i in taken:
+                mon.free_tool_id(i)
+        assert second() == 2
+    assert tools() == before
+    assert not _line_profiler._legacy_line_events_localized()
+    for func in first, second:
+        assert get_tagged_line_stats(prof, func)[0]['line'][0] == 1
+
+
+def test_profilers_sharing_code(tracing_core):
+    """
+    Test that profilers profiling the same function record its calls
+    independently, while they are enabled and disabled independently,
+    and after one of them is deallocated.
+    """
+    def func():
+        return 1
+
+    prof_a = LineProfiler(func)
+    prof_b = LineProfiler(func)
+    prof_a.enable_by_count()
+    func()
+    prof_b.enable_by_count()
+    func()
+    prof_a.disable_by_count()
+    func()
+    prof_b.disable_by_count()
+    func()
+    assert _total_hits(prof_a, func) == 2
+    assert _total_hits(prof_b, func) == 2
+    del prof_a
+    gc.collect()
+    with prof_b:
+        func()
+    assert _total_hits(prof_b, func) == 3
+
+
+def test_registry_memory_reclaimed(tracing_core):
+    """
+    Test that the native data of the code blocks profiled is freed when
+    the profilers profiling them are deallocated, and that the code
+    objects which pointed to the freed data can be profiled again.
+    """
+    gc.collect()
+    baseline = _line_profiler._num_registered_blocks()
+    funcs = []
+    for i in range(200):
+        namespace, _ = _exec_tagged(
+            f'def f{i}(n):\n    return n + {i}\n', 1, f'<dynamic {i}>')
+        func = namespace[f'f{i}']
+        prof = LineProfiler(func)
+        with prof:
+            assert func(1) == i + 1
+        assert _total_hits(prof, func) == 1
+        funcs.append(func)
+        del prof
+    gc.collect()
+    assert _line_profiler._num_registered_blocks() == baseline
+    # The code objects still cache (now invalidated) pointers to the
+    # freed blocks
+    func = funcs[0]
+    func(1)
+    prof = LineProfiler(func)
+    with prof:
+        func(1)
+    assert _total_hits(prof, func) == 1
+    assert _line_profiler._num_registered_blocks() == baseline + 1
+
+
+@pytest.mark.parametrize('use_tsc', ['0', '1'])
+def test_timer_accuracy(use_tsc):
+    """
+    Test that the timings are accurate (compared with
+    `time.perf_counter()`) whether the timer is allowed to use the CPU's
+    timestamp counter or not, including when the thread moves between
+    CPU cores (where supported).
+
+    Note:
+        Allowing the timestamp counter doesn't mean it is used (see
+        `hpTimerInit()` in `timers.c`), and the test is skipped if it
+        isn't supported or isn't the kernel's clock source (since it
+        would just test the other timer again), but fails if it couldn't
+        be calibrated.
+    """
+    script = textwrap.dedent('''
+    import os
+    import sys
+    import time
+    from line_profiler import LineProfiler, _line_profiler
+
+    print(_line_profiler._tsc_status(), flush=True)
+
+    def sleeper(cpus, delay):
+        slept = 0
+        for cpu in cpus:
+            if cpu is not None:
+                os.sched_setaffinity(0, {cpu})
+            start = time.perf_counter()
+            time.sleep(delay)
+            slept += time.perf_counter() - start
+        return slept
+
+    cpus = [None]
+    if hasattr(os, 'sched_getaffinity'):
+        allowed = sorted(os.sched_getaffinity(0))
+        if len(allowed) > 1:
+            cpus = allowed[:2] * 3
+    delay = .02
+    prof = LineProfiler(sleeper)
+    with prof:
+        start = time.perf_counter()
+        slept = sleeper(cpus, delay)
+        wall = time.perf_counter() - start
+    stats = prof.get_stats()
+    (timings,) = stats.timings.values()
+    times = {lineno: t * stats.unit for lineno, _, t in timings}
+    assert all(t >= 0 for t in times.values()), times
+    total = sum(times.values())
+    assert .9 * delay * len(cpus) <= total <= 1.1 * wall + .005, (
+        total, wall)
+    # The `time.sleep()` line is timed within microseconds of what
+    # `time.perf_counter()` measures around it (which a miscalibrated
+    # timestamp counter would be off from by as much as it is)
+    sleeps = times[sleeper.__code__.co_firstlineno + 6]
+    assert abs(sleeps / slept - 1) < .01, (sleeps, slept)
+    ''')
+    env = {**os.environ, 'LINE_PROFILER_TSC': use_tsc}
+    proc = subprocess.run([sys.executable, '-c', script], env=env,
+                          capture_output=True, text=True)
+    status = proc.stdout.split('\n', 1)[0].strip()
+    if use_tsc == '1' and status in ('unsupported', 'not clocksource'):
+        pytest.skip(f'the timestamp counter is not used on this machine '
+                    f'({status}: it needs a Linux x86-64 build, a '
+                    f"constant-rate TSC, and 'tsc' as the kernel's clock "
+                    f'source)')
+    assert proc.returncode == 0, proc.stderr
+    assert status == ('disallowed' if use_tsc == '0' else 'used')
+
+
+@pytest.mark.parametrize(
+    ('use_tsc', 'clocksource', 'status'),
+    [('1', 'tsc', 'used'),
+     # The kernel doesn't trust the TSC to begin with
+     ('1', 'hpet', 'not clocksource'),
+     ('0', 'tsc', 'disallowed')])
+def test_clocksource_change(tmp_path, use_tsc, clocksource, status):
+    """
+    Test that the timestamp counter is only used if it is the kernel's
+    clock source when the first profiler is created (not when
+    line_profiler is imported), and that `LineProfiler.get_stats()` warns
+    that the timings may be inaccurate if the kernel has since stopped
+    using it, but not if that can't be told (with a stand-in for the file
+    giving the clock source, see `clocksource_is_tsc()` in `timers.c`).
+    """
+    script = textwrap.dedent('''
+    import json
+    import os
+    import sys
+    import warnings
+    from line_profiler import LineProfiler, _line_profiler
+
+    path = os.environ['_LINE_PROFILER_CLOCKSOURCE_FILE']
+
+    def set_clocksource(clocksource):
+        with open(path, 'w') as f:
+            f.write(clocksource + '\\n')
+
+    def func():
+        return 1
+
+    def get_warnings(prof):
+        with warnings.catch_warnings(record=True) as record:
+            warnings.simplefilter('always')
+            stats = prof.get_stats()
+        (timings,) = stats.timings.values()
+        assert sum(nhits for _, nhits, _ in timings) == 1, timings
+        return [str(w.message) for w in record]
+
+    set_clocksource(sys.argv[1])
+    prof = LineProfiler(func)
+    status = _line_profiler._tsc_status()
+    with prof:
+        func()
+    before = get_warnings(prof)
+    set_clocksource('hpet')  # The kernel switches to another clock source
+    after = get_warnings(prof)
+    still_used = _line_profiler._using_tsc()  # (The timer isn't switched)
+    os.remove(path)  # (So that it can't be told anymore)
+    unknown = get_warnings(prof)
+    print(json.dumps([status, still_used, before, after, unknown]))
+    ''')
+    clocksource_file = tmp_path / 'current_clocksource'
+    # (What it says when line_profiler is imported doesn't matter)
+    clocksource_file.write_text('hpet\n' if clocksource == 'tsc' else 'tsc\n')
+    env = {**os.environ, 'LINE_PROFILER_TSC': use_tsc,
+           '_LINE_PROFILER_CLOCKSOURCE_FILE': str(clocksource_file)}
+    proc = subprocess.run(
+        [sys.executable, '-c', script, clocksource], env=env,
+        capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    actual_status, still_used, before, after, unknown = json.loads(
+        proc.stdout)
+    if actual_status == 'unsupported' and status != 'disallowed':
+        pytest.skip('the timestamp counter is not supported on this '
+                    'machine (it needs a Linux x86-64 build and a '
+                    'constant-rate TSC)')
+    assert actual_status == status
+    assert still_used == (status == 'used')
+    assert before == []
+    assert unknown == []
+    if status == 'used':
+        assert len(after) == 1, after
+        assert 'clock source' in after[0], after
+        assert 'LINE_PROFILER_TSC=0' in after[0], after
+    else:
+        assert after == []
