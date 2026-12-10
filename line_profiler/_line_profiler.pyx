@@ -1423,6 +1423,15 @@ cdef class LineProfiler(_LineProfilerBase):
         self._threads_with_last_time.add(ident)
         self._manager._handle_disable_event(self)
 
+    def reset_stats(self):
+        """
+        Reset the currently accumulated timings information.
+        """
+        it = self._c_code_map.begin()
+        while it != self._c_code_map.end():
+            cython.operator.dereference(it).second.clear()
+            cython.operator.preincrement(it)
+
     def get_stats(self):
         """
         Returns:
